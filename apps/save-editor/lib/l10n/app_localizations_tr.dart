@@ -3175,6 +3175,23 @@ class AppLocalizationsTr extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Bu kayıt MARVIN etiketi taşıyor';
+
+  @override
+  String get cheatModeBody =>
+      'Bu kayıtta hile modu kullanıldı. Oyun bu yüzden onu MARVIN olarak etiketliyor ve içinde artık başarım açmıyor. Etiket kaldırılınca yeniden normal bir kayıt olur. Kaydederken her zamanki gibi bir yedek oluşturulur.';
+
+  @override
+  String get cheatModeQueued => 'MARVIN etiketi kaydederken kaldırılacak';
+
+  @override
+  String get cheatModeAction => 'MARVIN etiketini kaldır';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Etiket şu anda kaldırılamıyor — bu kayda yazılamıyor.';
+
+  @override
   String get statisticsTitle => 'İstatistikler';
 
   @override

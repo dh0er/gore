@@ -3208,6 +3208,24 @@ class AppLocalizationsFr extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Cette sauvegarde porte la marque MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'Le mode triche a été utilisé dans cette sauvegarde. Le jeu la marque donc MARVIN et n’y débloque plus aucun succès. Sans cette marque, elle redevient une sauvegarde normale. Une sauvegarde de secours est créée à l’enregistrement, comme toujours.';
+
+  @override
+  String get cheatModeQueued =>
+      'La marque MARVIN sera retirée à l’enregistrement';
+
+  @override
+  String get cheatModeAction => 'Retirer la marque MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'La marque ne peut pas être retirée pour le moment — cette sauvegarde ne peut pas être écrite.';
+
+  @override
   String get statisticsTitle => 'Statistiques';
 
   @override

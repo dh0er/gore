@@ -4865,6 +4865,36 @@ abstract class AppLocalizations {
   /// **'An older version of this editor revived NPCs without putting them back into the world, so the game never spawns them. Affected: {count}. The repair finishes the revive and brings them back. A backup is created when you save, as always.'**
   String npcWorldRepairBody(int count);
 
+  /// No description provided for @cheatModeTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'This savegame carries the MARVIN tag'**
+  String get cheatModeTitle;
+
+  /// No description provided for @cheatModeBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Cheat mode was used in this savegame. The game therefore tags it MARVIN and unlocks no more achievements in it. Removing the tag makes it a normal savegame again. A backup is created when you save, as always.'**
+  String get cheatModeBody;
+
+  /// No description provided for @cheatModeQueued.
+  ///
+  /// In en, this message translates to:
+  /// **'MARVIN tag will be removed on save'**
+  String get cheatModeQueued;
+
+  /// No description provided for @cheatModeAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove MARVIN tag'**
+  String get cheatModeAction;
+
+  /// No description provided for @cheatModeUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'The tag cannot be removed right now — this savegame cannot be written.'**
+  String get cheatModeUnavailable;
+
   /// No description provided for @statisticsTitle.
   ///
   /// In en, this message translates to:

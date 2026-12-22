@@ -3192,6 +3192,23 @@ class AppLocalizationsRo extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Această salvare poartă marcajul MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'În această salvare a fost folosit modul de trișat. De aceea jocul o marchează cu MARVIN și nu mai deblochează realizări în ea. Fără marcaj redevine o salvare normală. La salvare se creează, ca întotdeauna, o copie de rezervă.';
+
+  @override
+  String get cheatModeQueued => 'Marcajul MARVIN va fi eliminat la salvare';
+
+  @override
+  String get cheatModeAction => 'Elimină marcajul MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Marcajul nu poate fi eliminat acum — această salvare nu poate fi scrisă.';
+
+  @override
   String get statisticsTitle => 'Statistici';
 
   @override

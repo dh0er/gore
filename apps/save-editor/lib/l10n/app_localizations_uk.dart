@@ -3191,6 +3191,24 @@ class AppLocalizationsUk extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Це збереження має позначку MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'У цьому збереженні використовувався режим читів. Тому гра позначає його як MARVIN і більше не відкриває в ньому досягнення. Без позначки це знову звичайне збереження. Під час збереження, як завжди, створюється резервна копія.';
+
+  @override
+  String get cheatModeQueued =>
+      'Позначку MARVIN буде видалено під час збереження';
+
+  @override
+  String get cheatModeAction => 'Видалити позначку MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Зараз позначку не можна видалити — це збереження недоступне для запису.';
+
+  @override
   String get statisticsTitle => 'Статистика';
 
   @override

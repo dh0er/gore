@@ -3190,6 +3190,23 @@ class AppLocalizationsPt extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Este save tem a marca MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'O modo de trapaça foi usado neste save. Por isso o jogo o marca como MARVIN e não desbloqueia mais conquistas nele. Removê-la torna o save normal de novo. Ao salvar, um backup é criado, como sempre.';
+
+  @override
+  String get cheatModeQueued => 'A marca MARVIN será removida ao salvar';
+
+  @override
+  String get cheatModeAction => 'Remover marca MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Não é possível remover a marca agora — este save não pode ser gravado.';
+
+  @override
   String get statisticsTitle => 'Estatísticas';
 
   @override
@@ -6684,6 +6701,23 @@ class AppLocalizationsPtBr extends AppLocalizationsPt {
   String npcWorldRepairBody(int count) {
     return 'Uma versão anterior deste editor reviveu NPCs sem colocá-los de volta no mundo, então o jogo nunca os faz aparecer. Afetados: $count. O reparo conclui a revivência e os traz de volta. Ao salvar, um backup é criado, como sempre.';
   }
+
+  @override
+  String get cheatModeTitle => 'Este save tem a marca MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'O modo de trapaça foi usado neste save. Por isso o jogo o marca como MARVIN e não desbloqueia mais conquistas nele. Removê-la torna o save normal de novo. Ao salvar, um backup é criado, como sempre.';
+
+  @override
+  String get cheatModeQueued => 'A marca MARVIN será removida ao salvar';
+
+  @override
+  String get cheatModeAction => 'Remover marca MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Não é possível remover a marca agora — este save não pode ser gravado.';
 
   @override
   String get statisticsTitle => 'Estatísticas';

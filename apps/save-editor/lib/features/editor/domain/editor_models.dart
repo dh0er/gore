@@ -357,6 +357,7 @@ class SaveSlot {
     this.persistentProfileId,
     this.screenshot,
     this.difficulty,
+    this.cheatMode = false,
     this.isExternal = false,
   });
 
@@ -382,6 +383,7 @@ class SaveSlot {
       persistentProfileId: (json['persistentProfileId'] as num?)?.toInt(),
       screenshot: ScreenshotSummary.maybeFromJson(json['screenshot']),
       difficulty: DifficultySettings.maybeFromJson(json['difficulty']),
+      cheatMode: json['cheatMode'] == true,
       isExternal: json['isExternal'] as bool? ?? false,
     );
   }
@@ -422,6 +424,7 @@ class SaveSlot {
       persistentProfileId: isExternal ? null : inspection.persistentProfileId,
       screenshot: inspection.screenshot,
       difficulty: inspection.difficulty,
+      cheatMode: inspection.cheatMode,
       isExternal: isExternal,
     );
   }
@@ -446,6 +449,9 @@ class SaveSlot {
   final int? persistentProfileId;
   final ScreenshotSummary? screenshot;
   final DifficultySettings? difficulty;
+
+  /// Whether the save carries the game's MARVIN tag.
+  final bool cheatMode;
 
   /// True when this slot was opened directly and is not registered in the
   /// scanned folder's PersistentDataList.sav.
@@ -510,6 +516,8 @@ class SaveInspection {
     this.privateTypedParseStatus,
     this.privateTypedPropertyCount,
     this.privateTypedMaxDepth,
+    this.cheatMode = false,
+    this.canClearCheatMode = false,
   });
 
   factory SaveInspection.fromJson(Map<String, Object?> json) {
@@ -578,6 +586,12 @@ class SaveInspection {
       privateTypedPropertyCount: (typedParse?['propertyCount'] as num?)
           ?.toInt(),
       privateTypedMaxDepth: (typedParse?['maxDepth'] as num?)?.toInt(),
+      cheatMode: json['cheatMode'] == true,
+      canClearCheatMode:
+          (private?['writable'] as List?)?.contains(
+            'private.cheatMode.clear',
+          ) ??
+          false,
       raw: json,
     );
   }
@@ -615,6 +629,13 @@ class SaveInspection {
   /// Private writes are only safe when the full payload is decoded. A preview
   /// (partial) decode shows data read-only, so edit actions stay disabled.
   bool get privateEditable => privateDecoded && !privatePreview;
+
+  /// Whether cheat mode was used in this save, which the game shows as the
+  /// MARVIN tag.
+  final bool cheatMode;
+
+  /// Whether the core offers to remove that mark.
+  final bool canClearCheatMode;
 
   final PrivatePlayerSummary privatePlayer;
   final PrivateInventorySummary privateInventory;

@@ -3179,6 +3179,23 @@ class AppLocalizationsHu extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Ez a mentés MARVIN jelölést visel';
+
+  @override
+  String get cheatModeBody =>
+      'Ebben a mentésben csalásmódot használtak. A játék ezért MARVIN jelöléssel látja el, és többé nem old fel benne teljesítményeket. A jelölés eltávolítása után ismét normál mentés lesz. Mentéskor a szokásos módon biztonsági másolat készül.';
+
+  @override
+  String get cheatModeQueued => 'A MARVIN jelölés mentéskor törlődik';
+
+  @override
+  String get cheatModeAction => 'MARVIN jelölés eltávolítása';
+
+  @override
+  String get cheatModeUnavailable =>
+      'A jelölés most nem távolítható el — ez a mentés nem írható.';
+
+  @override
   String get statisticsTitle => 'Statisztikák';
 
   @override

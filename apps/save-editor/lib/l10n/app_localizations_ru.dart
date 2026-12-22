@@ -3201,6 +3201,23 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'У этого сохранения есть метка MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'В этом сохранении использовался режим читов. Поэтому игра помечает его как MARVIN и больше не открывает в нём достижения. Без метки это снова обычное сохранение. При сохранении, как обычно, создаётся резервная копия.';
+
+  @override
+  String get cheatModeQueued => 'Метка MARVIN будет удалена при сохранении';
+
+  @override
+  String get cheatModeAction => 'Удалить метку MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Сейчас метку удалить нельзя — это сохранение недоступно для записи.';
+
+  @override
   String get statisticsTitle => 'Статистика';
 
   @override

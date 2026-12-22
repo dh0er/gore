@@ -3186,6 +3186,23 @@ class AppLocalizationsCs extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Tato uložená hra má označení MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'V této uložené hře byl použit režim cheatů. Hra ji proto označuje jako MARVIN a už v ní neodemyká žádné achievementy. Po odstranění označení je to zase běžná uložená hra. Při uložení se jako vždy vytvoří záloha.';
+
+  @override
+  String get cheatModeQueued => 'Označení MARVIN se odstraní při uložení';
+
+  @override
+  String get cheatModeAction => 'Odstranit označení MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Označení teď nelze odstranit — do této uložené hry nelze zapisovat.';
+
+  @override
   String get statisticsTitle => 'Statistiky';
 
   @override

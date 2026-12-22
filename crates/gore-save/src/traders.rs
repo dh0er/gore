@@ -680,6 +680,7 @@ mod tests {
             descriptor: Default::default(),
             array_index: 0,
             tag_flags: 0,
+            tag_extra_size: 0,
             value_offset: 0,
             value_size: 0,
             value,
@@ -761,6 +762,7 @@ mod tests {
             )],
             footer: 0,
             consumed: 0,
+            undecoded: Vec::new(),
         }
     }
 

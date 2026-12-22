@@ -511,6 +511,7 @@ fn plan_with_root(
                 | PrivateEdit::StoryApply(_)
                 | PrivateEdit::NpcRelationship(_)
                 | PrivateEdit::LockSetUnlocked(_)
+                | PrivateEdit::CheatModeClear
                 | PrivateEdit::NpcRevive(_)
                 | PrivateEdit::KnowledgeAddCharacter(_)
                 | PrivateEdit::KnowledgeSetEntry(_)
@@ -594,10 +595,10 @@ fn plan_with_root(
         }
     }
     fixed.sort_by_key(|i| {
-        // A public rename is independent of private ordinals. Put it in the
-        // first group so its paired profile backup uses the pristine save.
+        // What also changes the profile list is independent of private ordinals.
+        // Put it in the first group so its paired backup uses the pristine save.
         (
-            edits[*i].path != "public.m_PlayerSaveName",
+            !crate::api::changes_persistent_data_list(&edits[*i].path),
             specs[*i]
                 .as_ref()
                 .is_some_and(crate::may_invalidate_caller_ordinals),
@@ -829,7 +830,7 @@ pub fn apply_with_progress(
         request["syncPersistentDataList"] = json!(
             sync && group
                 .iter()
-                .any(|i| raw[*i]["path"] == "public.m_PlayerSaveName")
+                .any(|i| crate::api::syncs_persistent_data_list(&raw[*i]))
         );
         for key in ["placementNotes", "clearPlacementNotes"] {
             request.as_object_mut().unwrap().remove(key);
