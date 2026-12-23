@@ -6,6 +6,19 @@ notes, so every release needs an entry.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.2] - 2026-12-22
+
+### Added
+
+- The MARVIN tag can now be removed from a savegame in which cheat mode was used.
+  The savegame list marks these savegames with a MARVIN badge.
+
+### Fixed
+
+- Some savegames that failed every action with "read out of bounds" now open and
+  can be edited.
+- A savegame added to a profile no longer takes over the MARVIN tag of another one.
+
 ## [1.5.1] - 2026-10-31
 
 ### Added

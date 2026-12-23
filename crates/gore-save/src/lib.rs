@@ -1,4 +1,5 @@
 pub mod api;
+mod cheat_mode;
 pub mod codec_backend;
 mod codec_calibration;
 pub mod factions;
@@ -151,6 +152,8 @@ pub struct SaveListItem {
     pub screenshot: Option<ScreenshotSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub difficulty: Option<DifficultySettings>,
+    /// Whether the save carries the MARVIN tag, see [`cheat_mode`].
+    pub cheat_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1157,6 +1160,7 @@ fn scan_save_dir_summary_readonly_with_codec_backend(
                     persistent_profile_id: normalized_profile_id,
                     screenshot: screenshot.clone(),
                     difficulty: difficulty_for_gsav_bytes(&data),
+                    cheat_mode: info["cheatMode"] == true,
                 });
             }
             Err(err) => saves.push(SaveListItem {
@@ -1181,6 +1185,7 @@ fn scan_save_dir_summary_readonly_with_codec_backend(
                 persistent_profile_id: normalized_profile_id,
                 screenshot: screenshot.clone(),
                 difficulty: None,
+                cheat_mode: false,
             }),
         }
     }
@@ -1219,6 +1224,7 @@ fn scan_save_dir_summary_readonly_with_codec_backend(
                 persistent_profile_id: Some(profile.profile_id),
                 screenshot: screenshots.get(slot).cloned(),
                 difficulty: None,
+                cheat_mode: false,
             });
         }
     }
@@ -4320,6 +4326,12 @@ fn inspect_bytes_with_codec_backend(
         }
         value["difficulty"] = serde_json::to_value(difficulty_for_gsav_bytes(data))
             .map_err(|e| CoreError::Parse(e.to_string()))?;
+        // The tag alone can outlive the fact (or the other way round), so a save
+        // counts as marked when either says so.
+        value["cheatMode"] = json!(
+            value["private"]["cheatMode"] == true
+                || cheat_mode::tagged(split_gsav(data)?.public_payload)
+        );
         Ok(value)
     } else if data.starts_with(b"GVAS") {
         Ok(parse_gvas(data, path))
@@ -5920,6 +5932,15 @@ where
             &player_save_name,
             profile_id,
         )?;
+        // The new row is a copy of another save's, whose MARVIN tag is not this one's.
+        let _ = patch_persistent_slot_scalar_if_present(
+            &mut persistent_edited,
+            slot,
+            "m_CheatMode",
+            properties::ScalarValue::Bool(cheat_mode::tagged(
+                split_gsav(&save_edited)?.public_payload,
+            )),
+        )?;
     }
     refresh_persistent_slot_metadata(
         &mut persistent_edited,
@@ -6924,7 +6945,7 @@ fn inspect_private_payload(
                     if preview {
                         None
                     } else {
-                        Some(properties::parse_private_root(&payload).map(Arc::new))
+                        Some(properties::parse_private_root_tolerant(&payload).map(Arc::new))
                     };
                 // Never swallow a panic into a silently empty ref list — the
                 // summaries below would then report an empty save.
@@ -7056,6 +7077,9 @@ fn inspect_private_payload(
                     // missing map entry and set member atomically.
                     "private.knowledge.setEntry",
                 ]);
+                if root.is_some_and(cheat_mode::clearable) {
+                    writable.push(cheat_mode::CLEAR_EDIT);
+                }
                 if story_writable {
                     writable.push("private.story.apply");
                 }
@@ -7108,6 +7132,7 @@ fn inspect_private_payload(
                 "npc": npc,
                 "factions": factions,
                 "typedParse": typed_parse,
+                "cheatMode": root.is_some_and(cheat_mode::recorded),
                 "writable": writable,
             }))
         }
@@ -7488,6 +7513,19 @@ fn summarize_typed_parse_result(
                 "maxDepth": counts.max_depth,
                 "consumed": root.consumed,
                 "payloadSize": payload.len(),
+                "undecodedCount": root.undecoded.len(),
+                "undecoded": root
+                    .undecoded
+                    .iter()
+                    .take(20)
+                    .map(|value| json!({
+                        "name": value.name,
+                        "type": value.type_name,
+                        "offset": value.value_offset,
+                        "size": value.value_size,
+                        "error": value.error,
+                    }))
+                    .collect::<Vec<_>>(),
             })
         }
         Err(err) => json!({
@@ -8603,7 +8641,7 @@ fn decode_private_root_cached(
     let parts = split_gsav(&data)?;
     let stream = parse_compressed_stream(&data, 13 + parts.public_payload.len())?;
     let decoded = decoded_private_payload_cached(path, &data, &stream, backend)?;
-    let root = Arc::new(properties::parse_private_root(&decoded)?);
+    let root = Arc::new(properties::parse_private_root_tolerant(&decoded)?);
     store_parsed_root_cache(path, save_sha1, Arc::clone(&root));
     Ok(root)
 }
@@ -10154,6 +10192,7 @@ fn summarize_memory_event_value(
         PV::Struct(SV::DateTime(ticks)) => json!(ticks),
         PV::Struct(SV::GameplayTagContainer(tags)) => json!(tags),
         PV::Struct(SV::Instanced(None)) => Value::Null,
+        PV::Struct(SV::UndecodedInstance { actual_type, .. }) => json!({ "type": actual_type }),
         PV::Struct(SV::Instanced(Some(instance))) => {
             if depth >= MEMORY_EVENT_SUMMARY_DEPTH {
                 if !instance.properties.is_empty() {
@@ -10686,8 +10725,10 @@ fn read_f64_property_at(payload: &[u8], refs: &[FStringRef], name_idx: usize) ->
     cursor += 4; // flags
     let size = u32::from_le_bytes(payload.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
     cursor += 4;
-    cursor += 1; // tag
-    if size != 8 || cursor + 8 > payload.len() {
+    let flags = *payload.get(cursor)?;
+    cursor += 1;
+    // Optional tag fields would stand where the value is expected.
+    if flags & properties::TAG_FLAGS_WITH_FIELDS != 0 || size != 8 || cursor + 8 > payload.len() {
         return None;
     }
     Some(f64::from_le_bytes(
@@ -10727,8 +10768,10 @@ fn i32_value_offset_after_type_ref(payload: &[u8], type_ref: &FStringRef) -> Opt
     cursor += 4; // flags
     let size = u32::from_le_bytes(payload.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
     cursor += 4;
-    cursor += 1; // tag
-    if size != 4 || cursor + 4 > payload.len() {
+    let flags = *payload.get(cursor)?;
+    cursor += 1;
+    // Optional tag fields would stand where the value is expected.
+    if flags & properties::TAG_FLAGS_WITH_FIELDS != 0 || size != 4 || cursor + 4 > payload.len() {
         return None;
     }
     Some(cursor)
@@ -10750,8 +10793,10 @@ fn f32_value_offset_after_type_ref(payload: &[u8], type_ref: &FStringRef) -> Opt
     cursor += 4; // flags
     let size = u32::from_le_bytes(payload.get(cursor..cursor + 4)?.try_into().ok()?) as usize;
     cursor += 4;
-    cursor += 1; // tag
-    if size != 4 || cursor + 4 > payload.len() {
+    let flags = *payload.get(cursor)?;
+    cursor += 1;
+    // Optional tag fields would stand where the value is expected.
+    if flags & properties::TAG_FLAGS_WITH_FIELDS != 0 || size != 4 || cursor + 4 > payload.len() {
         return None;
     }
     Some(cursor)
@@ -11313,7 +11358,8 @@ struct Edit {
 struct PersistentDataListSyncPlan {
     path: PathBuf,
     slot: String,
-    player_save_name: String,
+    player_save_name: Option<String>,
+    clear_cheat_mode: bool,
     original: Vec<u8>,
     edited: Vec<u8>,
 }
@@ -11571,9 +11617,11 @@ fn prepare_persistent_data_list_sync(
     save_path: &Path,
     edits: &[Edit],
 ) -> Result<Option<PersistentDataListSyncPlan>, CoreError> {
-    let Some(player_save_name) = player_save_name_edit_value(edits) else {
+    let player_save_name = player_save_name_edit_value(edits);
+    let clear_cheat_mode = edits.iter().any(|edit| edit.path == cheat_mode::CLEAR_EDIT);
+    if player_save_name.is_none() && !clear_cheat_mode {
         return Ok(None);
-    };
+    }
     let Some(slot) = save_path.file_stem().and_then(|value| value.to_str()) else {
         return Ok(None);
     };
@@ -11589,23 +11637,30 @@ fn prepare_persistent_data_list_sync(
     }
     let original = fs::read(&path)?;
     let mut edited = original.clone();
-    if !replace_persistent_slot_player_save_name(&mut edited, slot, player_save_name)? {
-        // The companion list exists and a sync was requested, but it has no
-        // entry for this slot. Abort instead of silently writing the slot file
-        // and leaving PersistentDataList.sav showing the old player save name.
-        return Err(CoreError::Validation(format!(
-            "PersistentDataList.sav has no entry for slot {slot}; cannot sync the \
-             player save name without leaving the slot file and companion list out of sync"
-        )));
+    if let Some(player_save_name) = player_save_name {
+        if !replace_persistent_slot_player_save_name(&mut edited, slot, player_save_name)? {
+            // The companion list exists and a sync was requested, but it has no
+            // entry for this slot. Abort instead of silently writing the slot file
+            // and leaving PersistentDataList.sav showing the old player save name.
+            return Err(CoreError::Validation(format!(
+                "PersistentDataList.sav has no entry for slot {slot}; cannot sync the \
+                 player save name without leaving the slot file and companion list out of sync"
+            )));
+        }
     }
-    validate_persistent_data_list_bytes(slot, player_save_name, &edited)?;
-    Ok(Some(PersistentDataListSyncPlan {
+    if clear_cheat_mode {
+        cheat_mode::clear_persistent(&mut edited, slot)?;
+    }
+    let plan = PersistentDataListSyncPlan {
         path,
         slot: slot.to_string(),
-        player_save_name: player_save_name.to_string(),
+        player_save_name: player_save_name.map(str::to_string),
+        clear_cheat_mode,
         original,
         edited,
-    }))
+    };
+    validate_persistent_data_list_bytes(&plan, &plan.edited)?;
+    Ok(Some(plan))
 }
 
 fn player_save_name_edit_value(edits: &[Edit]) -> Option<&str> {
@@ -11644,21 +11699,28 @@ fn validate_persistent_data_list_sync(
     tmp_path: &Path,
 ) -> Result<(), CoreError> {
     let written = fs::read(tmp_path)?;
-    validate_persistent_data_list_bytes(&plan.slot, &plan.player_save_name, &written)
+    validate_persistent_data_list_bytes(plan, &written)
 }
 
 fn validate_persistent_data_list_bytes(
-    slot: &str,
-    player_save_name: &str,
+    plan: &PersistentDataListSyncPlan,
     data: &[u8],
 ) -> Result<(), CoreError> {
-    let metadata = parse_persistent_slot_metadata(data);
-    let actual = metadata
-        .get(slot)
-        .and_then(|metadata| metadata.player_save_name.as_deref());
-    if actual != Some(player_save_name) {
+    let slot = &plan.slot;
+    if let Some(player_save_name) = plan.player_save_name.as_deref() {
+        let metadata = parse_persistent_slot_metadata(data);
+        let actual = metadata
+            .get(slot)
+            .and_then(|metadata| metadata.player_save_name.as_deref());
+        if actual != Some(player_save_name) {
+            return Err(CoreError::Validation(format!(
+                "PersistentDataList.sav did not retain synced m_PlayerSaveName for {slot}"
+            )));
+        }
+    }
+    if plan.clear_cheat_mode && cheat_mode::persistent_tagged(data, slot)? {
         return Err(CoreError::Validation(format!(
-            "PersistentDataList.sav did not retain synced m_PlayerSaveName for {slot}"
+            "PersistentDataList.sav did not retain the cleared m_CheatMode for {slot}"
         )));
     }
     Ok(())
@@ -11708,6 +11770,7 @@ fn parse_private_edit(edit: &Edit) -> Result<PrivateEdit, CoreError> {
             parse_private_inventory_reset_edit(edit).map(PrivateEdit::InventoryReset)
         }
         "private.inventory.repairSlots" => Ok(PrivateEdit::InventoryRepairSlots),
+        "private.cheatMode.clear" => Ok(PrivateEdit::CheatModeClear),
         // Length-neutral: the count is a bare i32 at the tail of its map
         // entry, so several of these batch safely into one write. Do NOT
         // list it as a splicing edit.
@@ -11945,6 +12008,148 @@ fn apply_private_edits(
         .chunks(max_chunk_size)
         .map(sha1_hex)
         .collect::<Vec<_>>();
+    if let Err(error) = apply_edit_specs(&mut private_payload, &edit_specs) {
+        // The save may hold values in an encoding we cannot read, which fails every
+        // strict parse. Those pass through untouched: run the batch again accepting
+        // exactly them, so anything an edit itself breaks still fails. Only a failed
+        // batch pays for finding out.
+        private_payload = decompress_private_payload(data, &stream, backend)?;
+        let Ok(root) = properties::parse_private_root_tolerant(&private_payload) else {
+            return Err(error);
+        };
+        if root.undecoded.is_empty() {
+            return Err(error);
+        }
+        for edit in &edit_specs {
+            ensure_edit_can_read(&root, &private_payload, edit)?;
+        }
+        let _known = properties::KnownUndecoded::accept(&root.undecoded);
+        apply_edit_specs(&mut private_payload, &edit_specs)?;
+        if !edit_specs.iter().any(may_drop_unreadable_values) {
+            let after = properties::parse_private_root_tolerant(&private_payload)?;
+            if let Some(lost) = properties::lost_undecoded(&root.undecoded, &after.undecoded) {
+                return Err(CoreError::Validation(format!(
+                    "this change would overwrite data in {} that cannot be read",
+                    lost.name
+                )));
+            }
+        }
+    }
+    let mut public_payload = parts.public_payload.to_vec();
+    if edit_specs
+        .iter()
+        .any(|edit| matches!(edit, PrivateEdit::CheatModeClear))
+    {
+        cheat_mode::clear_public(&mut public_payload)?;
+    }
+    let compressed_stream = rebuild_compressed_stream(
+        &stream,
+        data,
+        &private_payload,
+        &original_chunk_fingerprints,
+        backend,
+    )?;
+    Ok(build_gsav(
+        parts.version,
+        &public_payload,
+        &compressed_stream,
+        parts.trailer,
+    ))
+}
+
+/// Whether the user asked for something to be removed or replaced as a whole, with
+/// whatever unreadable data it holds.
+fn may_drop_unreadable_values(edit: &PrivateEdit) -> bool {
+    matches!(
+        edit,
+        PrivateEdit::InventoryReset(_)
+            | PrivateEdit::InventoryRemoveItem(_)
+            | PrivateEdit::TypedContainer(_)
+    )
+}
+
+/// The containers an edit changes only if it finds something in them. Such an edit
+/// takes one it cannot read for one with nothing to do.
+fn containers_searched_by(edit: &PrivateEdit) -> &'static [&'static str] {
+    match edit {
+        PrivateEdit::NpcRevive(_) => &[
+            "LooseTagsByGlobalId",
+            "GlobalIDsRemovedFromWorld",
+            "LongTermMemoryByGlobalId",
+            "m_SavedInventories",
+        ],
+        PrivateEdit::FactionsForgive(_) => &["GlobalCrimeDataEntries", "RelativeCrimeDataEntries"],
+        PrivateEdit::LockSetUnlocked(_) => &[
+            "m_UnlockedLocks",
+            "m_DoorsOpen",
+            "m_DoorsClosed",
+            "m_SavedDoorsMessagesName",
+            "m_SavedDoorsMessagesStruct",
+        ],
+        PrivateEdit::GlossarySetSegment(_) => &["QuestDataByClass", "LongTermMemoryByGlobalId"],
+        PrivateEdit::CheatModeClear => &["m_CheatMode", cheat_mode::FACT_KEY],
+        PrivateEdit::NpcRelationship(_) => &["RelationshipByGlobalId"],
+        PrivateEdit::SkillSet(_) => &["ActiveEffectsByGlobalId"],
+        // Searches every inventory of the save, which all sit in one of these.
+        PrivateEdit::InventoryRepairSlots => &["m_Slots", "Items", "m_Inventory"],
+        // These address one target, and fail when they cannot find or read it.
+        PrivateEdit::FString(_)
+        | PrivateEdit::PlayerName(_)
+        | PrivateEdit::ProfileName(_)
+        | PrivateEdit::PlayerAttribute(_)
+        | PrivateEdit::PlayerTransform(_)
+        | PrivateEdit::InventoryItemCount(_)
+        | PrivateEdit::InventoryAddItem(_)
+        | PrivateEdit::InventoryRemoveItem(_)
+        | PrivateEdit::InventoryReset(_)
+        | PrivateEdit::StoryApply(_)
+        | PrivateEdit::TypedSetValue(_)
+        | PrivateEdit::TypedContainer(_)
+        | PrivateEdit::KnowledgeAddCharacter(_)
+        | PrivateEdit::KnowledgeSetEntry(_)
+        | PrivateEdit::TraderSetStock(_)
+        | PrivateEdit::TraderAddItem(_)
+        | PrivateEdit::TraderRemoveItem(_) => &[],
+    }
+}
+
+/// Refuse an edit when a container it searches is unreadable, holds something
+/// unreadable, or may be hidden inside something unreadable. It would do half its
+/// work and report success.
+fn ensure_edit_can_read(
+    root: &properties::RootObject,
+    payload: &[u8],
+    edit: &PrivateEdit,
+) -> Result<(), CoreError> {
+    for name in containers_searched_by(edit) {
+        let container = properties::find_property_by_name(root, name)
+            .map(|(_, found)| found.value_offset..found.value_offset + found.value_size);
+        let stored_name = properties::encode_fstring_value(name);
+        let affected = root.undecoded.iter().any(|value| {
+            let raw = value.value_offset..value.value_offset + value.value_size;
+            value.name == *name
+                || container
+                    .as_ref()
+                    .is_some_and(|container| container.contains(&raw.start))
+                || payload[raw]
+                    .windows(stored_name.len())
+                    .any(|bytes| bytes == stored_name)
+        });
+        if affected {
+            return Err(CoreError::Validation(format!(
+                "this save holds data in {name} that cannot be read, so this change could \
+                 only be made in part"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Run a validated batch of private edits over the decoded payload, in order.
+fn apply_edit_specs(
+    private_payload: &mut Vec<u8>,
+    edit_specs: &[PrivateEdit],
+) -> Result<(), CoreError> {
     // One parse shared by the whole batch. Every edit re-resolves its target, so the
     // sequence still behaves exactly as separate writes did — it just stops re-parsing
     // 120 MB per edit when nothing moved.
@@ -11954,7 +12159,7 @@ fn apply_private_edits(
         .any(|edit| matches!(edit, PrivateEdit::InventoryItemCount(_)))
         && edit_specs.iter().any(|edit| raw_typed_path(edit).is_some())
     {
-        let root = root_cache.structural(&private_payload)?;
+        let root = root_cache.structural(private_payload)?;
         for count in edit_specs.iter().filter_map(|edit| match edit {
             PrivateEdit::InventoryItemCount(count) => Some(count),
             _ => None,
@@ -11968,9 +12173,9 @@ fn apply_private_edits(
             }
         }
     }
-    let case_paths = case_only_set_conflict_paths(&edit_specs);
+    let case_paths = case_only_set_conflict_paths(edit_specs);
     if !case_paths.is_empty() {
-        let root = root_cache.structural(&private_payload)?;
+        let root = root_cache.structural(private_payload)?;
         for path in case_paths {
             if set_path_folds_case(root, path)? {
                 return Err(CoreError::UnsupportedEdit(
@@ -11997,7 +12202,7 @@ fn apply_private_edits(
                     })
                     .collect::<Vec<_>>();
                 if apply_private_inventory_add_items_batched(
-                    &mut private_payload,
+                    private_payload,
                     &adds,
                     &mut root_cache,
                 )? {
@@ -12006,27 +12211,11 @@ fn apply_private_edits(
                 }
             }
         }
-        apply_private_edit_to_payload(
-            &mut private_payload,
-            &edit_specs[edit_index],
-            &mut root_cache,
-        )?;
+        apply_private_edit_to_payload(private_payload, &edit_specs[edit_index], &mut root_cache)?;
         edit_index += 1;
     }
-    root_cache.debug_validate(&private_payload);
-    let compressed_stream = rebuild_compressed_stream(
-        &stream,
-        data,
-        &private_payload,
-        &original_chunk_fingerprints,
-        backend,
-    )?;
-    Ok(build_gsav(
-        parts.version,
-        parts.public_payload,
-        &compressed_stream,
-        parts.trailer,
-    ))
+    root_cache.debug_validate(private_payload);
+    Ok(())
 }
 
 /// The path a raw `private.typed.*` edit addresses, if this is one.
@@ -12167,6 +12356,7 @@ fn structured_edit_target(edit: &PrivateEdit) -> Option<(&'static str, String)> 
     match edit {
         PrivateEdit::PlayerName(_) => Some(("player name", key([skills::HERO, ""]))),
         PrivateEdit::ProfileName(_) => Some(("profile name", key(["profile", ""]))),
+        PrivateEdit::CheatModeClear => Some(("cheat mode mark", key(["cheatMode", ""]))),
         PrivateEdit::NpcRelationship(relationship) => Some((
             "relationship of that NPC",
             key([relationship.id.as_str(), ""]),
@@ -12663,6 +12853,9 @@ fn structured_edit_rewrites(edit: &PrivateEdit, path: &[properties::PathSeg]) ->
         // Narrower still: it only rewrites ids, but it does so across every
         // container in the save, so it is not scoped to one actor.
         PrivateEdit::InventoryRepairSlots => path_writes_a_slot_id(path),
+        PrivateEdit::CheatModeClear => {
+            path_has_name(path, "m_CheatMode") || path_has_key(path, cheat_mode::FACT_KEY)
+        }
         // A trader edit is addressed by its row's position in m_Traders, and a
         // raw array operation ON that array renumbers the rows. Splitting the
         // two into separate writes does not rescue them: the index came from a
@@ -12724,6 +12917,8 @@ fn may_invalidate_caller_ordinals(edit: &PrivateEdit) -> bool {
         PrivateEdit::TypedSetValue(edit) => path_writes_a_slot_id(&edit.path),
         // Fixed-size boolean patches.
         PrivateEdit::FactionsForgive(_) => false,
+        // Drops one entry of a map whose entries are only ever addressed by key.
+        PrivateEdit::CheatModeClear => false,
         // Fresh whole-payload string scan, then a string patch.
         PrivateEdit::FString(_) | PrivateEdit::PlayerName(_) | PrivateEdit::ProfileName(_) => false,
         // Patch a fixed number of bytes in place; they cannot change any length.
@@ -12883,6 +13078,8 @@ enum PrivateEdit {
     /// positions (see [`misaligned_slot_containers`]). Carries no value: the
     /// damaged containers are whatever the save turns out to hold.
     InventoryRepairSlots,
+    /// Remove the game's cheat-mode mark, see [`cheat_mode`].
+    CheatModeClear,
     StoryApply(Vec<story::StoryChange>),
     TypedSetValue(PrivateTypedSetValueEdit),
     TypedContainer(PrivateTypedContainerEdit),
@@ -14595,6 +14792,7 @@ fn apply_private_edit_to_payload_uncached(
         PrivateEdit::InventoryRepairSlots => {
             apply_private_inventory_repair_slots_to_payload(payload)
         }
+        PrivateEdit::CheatModeClear => cheat_mode::clear_private(payload),
         PrivateEdit::StoryApply(changes) => story::apply_changes(payload, changes),
         PrivateEdit::TypedSetValue(edit) => {
             apply_private_typed_set_value_edit_to_payload(payload, edit)
@@ -15485,8 +15683,22 @@ fn struct_element_property<'a>(
 /// and every other slot's index untouched; the next item picked up reuses the
 /// first blank slot. Real saves carry dozens of these holes, which is why a
 /// picked-up item reappears in the middle of the list rather than at its end.
+///
+/// A definition that is there but cannot be read belongs to an item.
 fn slot_is_free(slot: &properties::PropertyValue) -> bool {
-    slot_item_definition(slot).unwrap_or_default().is_empty()
+    use properties::{PropertyValue, StructValue};
+    let Some(slot_data) = struct_element_property(slot, "m_SlotData") else {
+        return struct_element_properties(slot).is_some();
+    };
+    let PropertyValue::Struct(StructValue::Properties(props)) = &slot_data.value else {
+        return false;
+    };
+    match props.iter().find(|p| p.name == "m_ItemDefinition") {
+        Some(definition) => {
+            matches!(&definition.value, PropertyValue::Object(path) if path.is_empty())
+        }
+        None => true,
+    }
 }
 
 /// The `m_SlotData.m_ItemDefinition` asset path of an ItemVirtualData slot.
@@ -15957,6 +16169,7 @@ fn property_carries_state(prop: &properties::Property) -> bool {
                 instanced.properties.iter().any(property_carries_state)
             }
             SV::Instanced(None) => false,
+            SV::UndecodedInstance { .. } => true,
             // Native-serialized struct variants carry state only when non-default.
             SV::GameplayTagContainer(tags) => !tags.is_empty(),
             SV::Vector3 { x, y, z } => *x != 0.0 || *y != 0.0 || *z != 0.0,
@@ -22847,6 +23060,7 @@ mod tests {
             bool_property("m_QuickSave", quick_save),
             bool_property("m_AutoSave", auto_save),
             int_property("m_ProfileId", 0),
+            bool_property("m_CheatMode", false),
             fstring("None"),
         ]
         .concat()
@@ -22924,6 +23138,7 @@ mod tests {
         profile.extend_from_slice(&bool_property("m_Survival", false));
         profile.extend_from_slice(&bool_property("m_PermanentDeath", false));
         profile.extend_from_slice(&bool_property("m_PermanentDeathGameOver", false));
+        profile.extend_from_slice(&bool_property("m_CheatMode", false));
         profile.extend_from_slice(&bool_property("m_FakeSloppyCombos", false));
         profile.extend_from_slice(&int_property("m_MaxQuick", 3));
         profile.extend_from_slice(&int_property("m_MaxAuto", 3));
@@ -24169,6 +24384,552 @@ mod tests {
             traders::trader_detail(&root, index).unwrap().summary.ore,
             Some(200)
         );
+    }
+
+    /// Rewrites a save's decoded private payload with `change`.
+    fn with_private_payload(save: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let backend = codec_backend::KrakenBackend;
+        let parts = split_gsav(save).unwrap();
+        let stream = parse_compressed_stream(save, 13 + parts.public_payload.len()).unwrap();
+        let mut payload = decompress_private_payload(save, &stream, &backend).unwrap();
+        change(&mut payload);
+        let rebuilt = rebuild_compressed_stream(&stream, save, &payload, &[], &backend).unwrap();
+        build_gsav(parts.version, parts.public_payload, &rebuilt, parts.trailer)
+    }
+
+    fn private_payload_of(save: &[u8]) -> Vec<u8> {
+        let parts = split_gsav(save).unwrap();
+        let stream = parse_compressed_stream(save, 13 + parts.public_payload.len()).unwrap();
+        decompress_private_payload(save, &stream, &codec_backend::KrakenBackend).unwrap()
+    }
+
+    /// `save` as the game leaves it after cheat mode was used: the fact in the private
+    /// payload, the flag in both public blocks.
+    fn marked_with_cheat_mode(save: &[u8]) -> Vec<u8> {
+        let mut marked = with_private_payload(save, |payload| {
+            let root = properties::parse_private_root(payload).unwrap();
+            let path =
+                ["m_GenericData", "{GameStateDataBase}", "m_GenericData"].map(str::to_string);
+            let chain = properties::resolve_chain(
+                &root.properties,
+                &properties::parse_path(&path).unwrap(),
+            )
+            .unwrap();
+            let mut entry_bytes = fstring(cheat_mode::FACT_KEY);
+            entry_bytes.extend_from_slice(&1f32.to_le_bytes());
+            properties::patch_container(
+                payload,
+                chain.target,
+                &chain.enclosing_size_fields,
+                &properties::ContainerEdit::MapInsert { entry_bytes },
+            )
+            .unwrap();
+        });
+        let end = 13 + split_gsav(&marked).unwrap().public_payload.len();
+        // The embedded start saves are older than the public flag. Another flag of the
+        // same length stands in for it, so its real position and framing are tested.
+        for at in 13..end {
+            if marked[at..].starts_with(b"m_QuickSave") {
+                marked[at..at + 11].copy_from_slice(b"m_CheatMode");
+            }
+        }
+        let flags = {
+            let root = properties::parse_property_list_root(&marked[13..end]).unwrap();
+            public_field_paths(&root, "m_CheatMode")
+                .iter()
+                .map(|path| {
+                    let path = properties::parse_path(path).unwrap();
+                    properties::resolve(&root.properties, &path)
+                        .unwrap()
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags.len(), 2, "the fixture has both public copies");
+        for flag in flags {
+            properties::patch_scalar(
+                &mut marked[13..end],
+                &flag,
+                properties::ScalarValue::Bool(true),
+            )
+            .unwrap();
+        }
+        marked
+    }
+
+    fn tag_slot(list: &mut Vec<u8>, slot: &str) {
+        let tagged = properties::ScalarValue::Bool(true);
+        assert!(
+            patch_persistent_slot_scalar_if_present(list, slot, "m_CheatMode", tagged).unwrap()
+        );
+    }
+
+    fn profile_is_tagged(list: &[u8]) -> bool {
+        let root = parse_profile_file(list).unwrap();
+        let path = profile_difficulty_path(&root, 0, "m_CheatMode")
+            .unwrap()
+            .unwrap();
+        let path = properties::parse_path(&path).unwrap();
+        properties::resolve(&root.properties, &path).unwrap().value
+            == properties::PropertyValue::Bool(true)
+    }
+
+    fn cheat_mode_list(tagged_slots: &[&str]) -> Vec<u8> {
+        let mut list = persistent_data_list(&[
+            ("G1R-001", "One", 1, "MainMap", 1.0, false, false),
+            ("G1R-002", "Two", 1, "MainMap", 2.0, false, false),
+        ]);
+        for slot in tagged_slots {
+            tag_slot(&mut list, slot);
+        }
+        patch_profile_difficulty_bool(&mut list, 0, "m_CheatMode", true).unwrap();
+        list
+    }
+
+    fn inspect_private(path: &Path) -> Value {
+        let backend = codec_backend::KrakenBackend;
+        inspect_save_with_codec_backend(path, true, Some(&backend), None).unwrap()
+    }
+
+    fn clear_cheat_mode_edit() -> Value {
+        json!({"path": cheat_mode::CLEAR_EDIT, "value": true})
+    }
+
+    #[test]
+    fn clearing_cheat_mode_restores_the_save_and_the_list() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("G1R-001.sav");
+        let list_path = dir.path().join("PersistentDataList.sav");
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let marked = marked_with_cheat_mode(clean);
+        let list = cheat_mode_list(&["G1R-001"]);
+        fs::write(&path, &marked).unwrap();
+        fs::write(&list_path, &list).unwrap();
+
+        let listed = || scan_save_dir(dir.path()).unwrap()[0].cheat_mode;
+        assert!(listed());
+        let before = inspect_private(&path);
+        assert_eq!(before["cheatMode"], true);
+        assert_eq!(before["private"]["cheatMode"], true);
+        assert!(
+            before["private"]["writable"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(cheat_mode::CLEAR_EDIT))
+        );
+
+        // Renaming in the same write must reach the list as well.
+        let request = |dry_run: bool| {
+            json!({
+                "path": path,
+                "edits": [
+                    clear_cheat_mode_edit(),
+                    {"path": "public.m_PlayerSaveName", "value": "Renamed"},
+                ],
+                "syncPersistentDataList": true,
+                "dryRun": dry_run,
+            })
+        };
+        workflow::apply_request(&request(true)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), marked);
+        assert_eq!(fs::read(&list_path).unwrap(), list);
+
+        let result = workflow::apply_request(&request(false)).unwrap();
+        assert_eq!(result["complete"], true, "{result}");
+        assert!(!listed());
+        let after = inspect_private(&path);
+        assert_eq!(after["cheatMode"], false);
+        assert_eq!(after["private"]["cheatMode"], false);
+        assert_eq!(after["public"]["playerSaveName"], "Renamed");
+        // Nothing but the mark is gone: this is the payload it was put on.
+        assert!(private_payload_of(&fs::read(&path).unwrap()) == private_payload_of(clean));
+
+        let list_after = fs::read(&list_path).unwrap();
+        assert!(!cheat_mode::persistent_tagged(&list_after, "G1R-001").unwrap());
+        assert!(!profile_is_tagged(&list_after));
+        assert_eq!(
+            persistent_slot_metadata_for_dir(dir.path()).unwrap()["G1R-001"]
+                .player_save_name
+                .as_deref(),
+            Some("Renamed")
+        );
+        let backups = &result["results"][0];
+        assert_eq!(
+            fs::read(backups["backupPath"].as_str().unwrap()).unwrap(),
+            marked
+        );
+        assert_eq!(
+            fs::read(backups["persistentBackupPath"].as_str().unwrap()).unwrap(),
+            list
+        );
+
+        // A second time there is nothing left to change.
+        let once = fs::read(&path).unwrap();
+        workflow::apply_request(&json!({
+            "path": path,
+            "edits": [clear_cheat_mode_edit()],
+            "syncPersistentDataList": true,
+        }))
+        .unwrap();
+        assert!(private_payload_of(&fs::read(&path).unwrap()) == private_payload_of(&once));
+        assert_eq!(fs::read(&list_path).unwrap(), list_after);
+    }
+
+    #[test]
+    fn a_profile_stays_tagged_while_another_of_its_saves_is() {
+        let mut list = cheat_mode_list(&["G1R-001", "G1R-002"]);
+        cheat_mode::clear_persistent(&mut list, "G1R-001").unwrap();
+        assert!(!cheat_mode::persistent_tagged(&list, "G1R-001").unwrap());
+        assert!(cheat_mode::persistent_tagged(&list, "G1R-002").unwrap());
+        assert!(profile_is_tagged(&list));
+
+        cheat_mode::clear_persistent(&mut list, "G1R-002").unwrap();
+        assert!(!profile_is_tagged(&list));
+
+        // A tagged save of a different profile does not hold this one back.
+        let mut list = cheat_mode_list(&["G1R-001", "G1R-002"]);
+        let other_profile = properties::ScalarValue::Int(1);
+        patch_persistent_slot_scalar_if_present(&mut list, "G1R-002", "m_ProfileId", other_profile)
+            .unwrap();
+        cheat_mode::clear_persistent(&mut list, "G1R-001").unwrap();
+        assert!(!profile_is_tagged(&list));
+        assert!(cheat_mode::persistent_tagged(&list, "G1R-002").unwrap());
+    }
+
+    #[test]
+    fn clearing_cheat_mode_leaves_a_list_without_the_save_alone() {
+        let list = cheat_mode_list(&["G1R-002"]);
+        let mut edited = list.clone();
+        cheat_mode::clear_persistent(&mut edited, "G1R-009").unwrap();
+        assert_eq!(edited, list);
+    }
+
+    /// `save` with the body of one entry of the big `m_GenericData` map unreadable.
+    fn with_unreadable_entry(save: &[u8], add: bool) -> Vec<u8> {
+        with_private_payload(save, |payload| {
+            let root = properties::parse_private_root(payload).unwrap();
+            let path = properties::parse_path(&["m_GenericData".to_string()]).unwrap();
+            let chain = properties::resolve_chain(&root.properties, &path).unwrap();
+            if add {
+                let mut entry_bytes = fstring("UnknownSystem");
+                entry_bytes.extend_from_slice(&fstring("/Script/G1R.UnknownSaveData"));
+                entry_bytes.extend_from_slice(&33u32.to_le_bytes());
+                entry_bytes.extend_from_slice(&761_540_914u32.to_le_bytes());
+                entry_bytes.extend_from_slice(&[7; 29]);
+                let edit = properties::ContainerEdit::MapInsert { entry_bytes };
+                properties::patch_container(
+                    payload,
+                    chain.target,
+                    &chain.enclosing_size_fields,
+                    &edit,
+                )
+                .unwrap();
+                return;
+            }
+            // Damage the entry that holds the cheat fact itself.
+            let properties::PropertyValue::Map { entries, .. } = &chain.target.value else {
+                panic!("m_GenericData is a map");
+            };
+            let state = entries
+                .iter()
+                .find_map(|(key, value)| match value {
+                    properties::PropertyValue::Struct(properties::StructValue::Instanced(
+                        Some(state),
+                    )) if properties::map_key_to_string(key).as_deref()
+                        == Some("GameStateDataBase") =>
+                    {
+                        Some(state)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let at = state.data_size_offset + 4;
+            payload[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+        })
+    }
+
+    #[test]
+    fn one_unreadable_map_entry_leaves_the_others_usable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("G1R-001.sav");
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let odd = with_unreadable_entry(clean, true);
+        fs::write(
+            &path,
+            with_unreadable_entry(&marked_with_cheat_mode(clean), true),
+        )
+        .unwrap();
+        assert!(
+            properties::parse_private_root(&private_payload_of(&odd))
+                .unwrap_err()
+                .to_string()
+                .contains("need 761540914, remaining 29")
+        );
+
+        let response: Value = serde_json::from_str(&execute_json(
+            &json!({"command": "private.characters.list", "payload": {"path": path}}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let undecoded = &inspect_private(&path)["private"]["typedParse"]["undecoded"];
+        assert_eq!(undecoded.as_array().unwrap().len(), 1);
+        assert_eq!(undecoded[0]["name"], "/Script/G1R.UnknownSaveData");
+        assert_eq!(undecoded[0]["size"], 33);
+
+        workflow::apply_request(&json!({"path": path, "edits": [clear_cheat_mode_edit()]}))
+            .unwrap();
+        assert!(private_payload_of(&fs::read(&path).unwrap()) == private_payload_of(&odd));
+    }
+
+    #[test]
+    fn cheat_mode_is_not_called_cleared_when_its_record_is_unreadable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("G1R-001.sav");
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let save = with_unreadable_entry(&marked_with_cheat_mode(clean), false);
+        fs::write(&path, &save).unwrap();
+
+        let inspected = inspect_private(&path);
+        assert_eq!(inspected["cheatMode"], true, "the public tag still shows");
+        assert!(
+            !inspected["private"]["writable"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(cheat_mode::CLEAR_EDIT))
+        );
+        let request = json!({"path": path, "edits": [clear_cheat_mode_edit()]});
+        let refused = match workflow::apply_request(&request) {
+            Ok(result) => result["complete"] != true,
+            Err(_) => true,
+        };
+        assert!(refused);
+        assert!(fs::read(&path).unwrap() == save);
+    }
+
+    #[test]
+    fn edits_refuse_what_they_would_only_do_in_part() {
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let payload = private_payload_of(clean);
+        let revive = |id: &str| json!({"path": "private.npc.revive", "value": {"id": id}});
+        let forgive = json!({"path": "private.factions.forgive", "value": {"guild": "Other"}});
+        let check = |payload: &[u8], edit: &Value| {
+            let edit: Edit = serde_json::from_value(edit.clone()).unwrap();
+            let root = properties::parse_private_root_tolerant(payload).unwrap();
+            assert_eq!(root.undecoded.len(), 1);
+            ensure_edit_can_read(&root, payload, &parse_private_edit(&edit).unwrap())
+        };
+        // Damage the first bytes of a property's value, wherever it sits.
+        let damaged = |name: &str| {
+            let root = properties::parse_private_root(&payload).unwrap();
+            let (_, property) = properties::find_property_by_name(&root, name).unwrap();
+            let mut payload = payload.clone();
+            // A map or set starts with its count of removed entries, an array with its count.
+            for byte in &mut payload[property.value_offset..property.value_offset + 8] {
+                *byte = 0x2d;
+            }
+            payload
+        };
+
+        let corpses = damaged("m_SavedInventories");
+        let error = check(&corpses, &revive("Any")).unwrap_err().to_string();
+        assert!(error.contains("m_SavedInventories"), "{error}");
+        let repair = json!({"path": "private.inventory.repairSlots", "value": true});
+        check(&damaged("m_Slots"), &repair).unwrap_err();
+        let skill = json!({"path": "private.skills.set",
+            "value": {"actor": "Hero", "base": "Picklock", "tier": "Master"}});
+        check(&damaged("ActiveEffectsByGlobalId"), &skill).unwrap_err();
+        let friend = json!({"path": "private.npc.setRelationship",
+            "value": {"id": "Any", "relationship": "Friend"}});
+        check(&damaged("RelationshipByGlobalId"), &friend).unwrap_err();
+        // Only the edits that need it are affected.
+        check(&corpses, &forgive).unwrap();
+        check(&corpses, &clear_cheat_mode_edit()).unwrap();
+
+        // Hidden: the whole struct around the crime lists is unreadable.
+        let hidden = with_private_payload(clean, |payload| {
+            let root = properties::parse_private_root(payload).unwrap();
+            let (_, crimes) =
+                properties::find_property_by_name(&root, "GlobalCrimeDataEntries").unwrap();
+            // The type name's length is part of the tag, so the struct holding it fails.
+            let tag = fstring("GlobalCrimeDataEntries");
+            let at = (0..crimes.value_offset)
+                .rev()
+                .find(|at| payload[*at..].starts_with(&tag))
+                .unwrap()
+                + tag.len();
+            payload[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+        });
+        let hidden = private_payload_of(&hidden);
+        let error = check(&hidden, &forgive).unwrap_err().to_string();
+        assert!(error.contains("GlobalCrimeDataEntries"), "{error}");
+        check(&hidden, &revive("Any")).unwrap();
+    }
+
+    /// The offset of the asset path's length in the `nth` occupied slot of the player.
+    fn occupied_slot_definition(payload: &[u8], nth: usize) -> usize {
+        let root = properties::parse_private_root(payload).unwrap();
+        let inventory = resolve_inventory_path(&root, None).unwrap();
+        let mut path = inventory.clone();
+        path.extend(main_container_slots_suffix(&root, &inventory).unwrap());
+        let slots =
+            properties::resolve(&root.properties, &properties::parse_path(&path).unwrap()).unwrap();
+        let properties::PropertyValue::Array { elements } = &slots.value else {
+            panic!("m_Slots is not an array")
+        };
+        let slot = elements
+            .iter()
+            .filter(|slot| !slot_is_free(slot))
+            .nth(nth)
+            .unwrap();
+        let properties::PropertyValue::Struct(properties::StructValue::Properties(data)) =
+            &struct_element_property(slot, "m_SlotData").unwrap().value
+        else {
+            panic!("m_SlotData is not a struct")
+        };
+        data.iter()
+            .find(|property| property.name == "m_ItemDefinition")
+            .unwrap()
+            .value_offset
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_read_keeps_its_slot() {
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let save = with_private_payload(clean, |payload| {
+            let at = occupied_slot_definition(payload, 0);
+            payload[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+        });
+        let unreadable = |save: &[u8]| {
+            properties::parse_private_root_tolerant(&private_payload_of(save))
+                .unwrap()
+                .undecoded
+        };
+        let before = unreadable(&save);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].name, "m_ItemDefinition");
+        let add = |path: &str| -> Edit {
+            serde_json::from_value(json!({
+                "path": "private.inventory.addItem",
+                "value": {"path": format!("/Script/Angelscript.{path}"), "count": 1},
+            }))
+            .unwrap()
+        };
+        let (sword, axe) = (add("ItMw_1H_Sword_01"), add("ItMw_1H_Axe_01"));
+
+        for edits in [vec![&sword], vec![&sword, &axe]] {
+            let written =
+                apply_private_edits(&save, &edits, Some(&codec_backend::KrakenBackend)).unwrap();
+            let after = unreadable(&written);
+            assert!(properties::lost_undecoded(&before, &after).is_none());
+            assert_eq!(after.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_write_that_loses_unreadable_data_is_refused() {
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let mut path = String::new();
+        let save = with_private_payload(clean, |payload| {
+            let at = occupied_slot_definition(payload, 0);
+            payload[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+            let root = properties::parse_private_root_tolerant(payload).unwrap();
+            let inventory = resolve_inventory_path(&root, None).unwrap();
+            let mut slot = inventory.clone();
+            slot.extend(main_container_slots_suffix(&root, &inventory).unwrap());
+            let slots =
+                properties::resolve(&root.properties, &properties::parse_path(&slot).unwrap())
+                    .unwrap();
+            let properties::PropertyValue::Array { elements } = &slots.value else {
+                panic!("m_Slots is not an array")
+            };
+            let index = elements
+                .iter()
+                .position(|slot| !slot_is_free(slot) && slot_item_definition(slot).is_none())
+                .unwrap();
+            slot.push(format!("[{index}]"));
+            slot.push("m_SlotData".into());
+            slot.push("m_ItemDefinition".into());
+            path = serde_json::to_string(&slot).unwrap();
+        });
+        let edit: Edit = serde_json::from_value(json!({
+            "path": "private.typed.setValue",
+            "value": {
+                "path": serde_json::from_str::<Value>(&path).unwrap(),
+                "value": "/Script/Angelscript.ItMw_1H_Sword_01",
+            },
+        }))
+        .unwrap();
+        let error = apply_private_edits(&save, &[&edit], Some(&codec_backend::KrakenBackend))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("m_ItemDefinition"), "{error}");
+    }
+
+    #[test]
+    fn scanned_numbers_refuse_tags_with_optional_fields() {
+        let tag = |flags: u8| {
+            let mut out = fstring("FloatProperty");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.push(flags);
+            out.extend_from_slice(&[0; 20]);
+            out
+        };
+        let offset = |flags| {
+            let payload = tag(flags);
+            let refs = scan_fstrings(&payload, 0);
+            (
+                f32_value_offset_after_type_ref(&payload, &refs[0]),
+                i32_value_offset_after_type_ref(&payload, &refs[0]),
+            )
+        };
+        assert_eq!(offset(0), (Some(27), Some(27)));
+        for flags in [1, 2, 4] {
+            assert_eq!(offset(flags), (None, None), "{flags}");
+        }
+    }
+
+    /// `save` with a string at the end of its private payload that nothing can decode.
+    fn with_unreadable_value(save: &[u8]) -> Vec<u8> {
+        with_private_payload(save, |payload| {
+            let mut odd = str_property("m_Odd", "0123456789012345678901234567");
+            let at = odd.len() - 33;
+            odd[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+            let end = payload.len() - fstring("None").len() - 4;
+            payload.splice(end..end, odd);
+        })
+    }
+
+    #[test]
+    fn an_unreadable_value_neither_blocks_reading_nor_writing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("G1R-001.sav");
+        let clean = startsaves::start_save_bytes(startsaves::ResourcesLevel::Gothic);
+        let odd = with_unreadable_value(clean);
+        fs::write(&path, with_unreadable_value(&marked_with_cheat_mode(clean))).unwrap();
+        assert!(
+            properties::parse_private_root(&private_payload_of(&fs::read(&path).unwrap()))
+                .unwrap_err()
+                .to_string()
+                .contains("need 761540914, remaining 29")
+        );
+
+        let response: Value = serde_json::from_str(&execute_json(
+            &json!({"command": "private.characters.list", "payload": {"path": path}}).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let inspected = inspect_private(&path);
+        assert_eq!(inspected["private"]["typedParse"]["status"], "ok");
+        assert_eq!(inspected["private"]["typedParse"]["undecodedCount"], 1);
+        assert_eq!(
+            inspected["private"]["typedParse"]["undecoded"][0]["name"],
+            "m_Odd"
+        );
+
+        workflow::apply_request(&json!({"path": path, "edits": [clear_cheat_mode_edit()]}))
+            .unwrap();
+        assert!(private_payload_of(&fs::read(&path).unwrap()) == private_payload_of(&odd));
     }
 
     #[test]

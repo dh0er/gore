@@ -11,6 +11,7 @@ game install. For modding, use the [`gore` CLI](../../docs/guide/README.md) or
 ## Features
 
 - Profile: Change difficulty settings; set the in-game time (play clock).
+- Cheat mode: Remove the MARVIN tag that using cheats leaves in a savegame.
 - Player & NPCs: Edit stats, attributes, all talents/skills and much more;
   revive a dead NPC (restore health, strip the death state).
 - Position: Move the player to exact coordinates or a named location, with an

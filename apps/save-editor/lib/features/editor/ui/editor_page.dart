@@ -18,6 +18,7 @@ import 'package:goresave/features/editor/domain/game_time.dart';
 import 'package:goresave/features/editor/domain/item_icon_catalog.dart';
 import 'package:goresave/features/editor/domain/pending_edits.dart';
 import 'package:goresave/features/editor/ui/characters_tab.dart';
+import 'package:goresave/features/editor/ui/cheat_mode_button.dart';
 import 'package:goresave/features/editor/ui/game_icon.dart';
 import 'package:goresave/features/editor/ui/game_time_dialog.dart';
 import 'package:goresave/features/editor/ui/npc_world_repair_banner.dart';
@@ -1109,10 +1110,21 @@ class _SaveSlotCard extends StatelessWidget {
                           ),
                         ),
                       )
-                    : _ScreenshotPreview(
-                        screenshot: save.screenshot,
-                        slot: save.slot,
-                        compact: true,
+                    : Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _ScreenshotPreview(
+                            screenshot: save.screenshot,
+                            slot: save.slot,
+                            compact: true,
+                          ),
+                          if (save.cheatMode)
+                            const Positioned(
+                              left: 4,
+                              bottom: 4,
+                              child: CheatModeBadge(),
+                            ),
+                        ],
                       ),
               ),
               const SizedBox(width: 10),
@@ -2255,6 +2267,16 @@ class _HeaderCardState extends State<_HeaderCard> {
                     const Spacer()
                   else
                     const SizedBox(height: 12),
+                  if (inspection.cheatMode) ...[
+                    if (fillPreviewHeight) const SizedBox(height: 8),
+                    CheatModeButton(
+                      notifier: notifier,
+                      available: canClearCheatMode(inspection, state),
+                      syncPersistentDataList:
+                          state.selectedSave?.isExternal != true,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                   if (fillPreviewHeight)
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.end,

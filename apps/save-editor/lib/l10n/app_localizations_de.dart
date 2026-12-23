@@ -3190,6 +3190,23 @@ class AppLocalizationsDe extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Dieses Savegame trägt den MARVIN-Tag';
+
+  @override
+  String get cheatModeBody =>
+      'In diesem Savegame wurde der Cheat-Modus benutzt. Das Spiel markiert es deshalb mit MARVIN und schaltet darin keine Erfolge mehr frei. Ohne den Tag ist es wieder ein normales Savegame. Beim Speichern wird wie immer ein Backup angelegt.';
+
+  @override
+  String get cheatModeQueued => 'MARVIN-Tag wird beim Speichern entfernt';
+
+  @override
+  String get cheatModeAction => 'MARVIN-Tag entfernen';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Der Tag lässt sich gerade nicht entfernen — dieser Spielstand lässt sich nicht schreiben.';
+
+  @override
   String get statisticsTitle => 'Statistiken';
 
   @override

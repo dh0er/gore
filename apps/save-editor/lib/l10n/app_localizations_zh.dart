@@ -3046,6 +3046,22 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => '此存档带有 MARVIN 标记';
+
+  @override
+  String get cheatModeBody =>
+      '此存档中使用过作弊模式。因此游戏会将其标记为 MARVIN，并且不再解锁任何成就。移除后，存档会恢复为普通存档。保存时照常会创建备份。';
+
+  @override
+  String get cheatModeQueued => '保存时将移除 MARVIN 标记';
+
+  @override
+  String get cheatModeAction => '移除 MARVIN 标记';
+
+  @override
+  String get cheatModeUnavailable => '目前无法移除标记 — 此存档无法写入。';
+
+  @override
   String get statisticsTitle => '统计';
 
   @override
@@ -6383,6 +6399,22 @@ class AppLocalizationsZhHans extends AppLocalizationsZh {
   String npcWorldRepairBody(int count) {
     return '此编辑器的旧版本复活了 NPC，却没有把它们放回世界，因此游戏不会再生成它们。受影响：$count。修复会完成复活并让它们回来。保存时照常会创建备份。';
   }
+
+  @override
+  String get cheatModeTitle => '此存档带有 MARVIN 标记';
+
+  @override
+  String get cheatModeBody =>
+      '此存档中使用过作弊模式。因此游戏会将其标记为 MARVIN，并且不再解锁任何成就。移除后，存档会恢复为普通存档。保存时照常会创建备份。';
+
+  @override
+  String get cheatModeQueued => '保存时将移除 MARVIN 标记';
+
+  @override
+  String get cheatModeAction => '移除 MARVIN 标记';
+
+  @override
+  String get cheatModeUnavailable => '目前无法移除标记 — 此存档无法写入。';
 
   @override
   String get statisticsTitle => '统计';
@@ -9734,6 +9766,22 @@ class AppLocalizationsZhHant extends AppLocalizationsZh {
   String npcWorldRepairBody(int count) {
     return '此編輯器的舊版本復活了 NPC，卻沒有把它們放回世界，因此遊戲不會再生成它們。受影響：$count。修復會完成復活並讓它們回來。儲存時照常會建立備份。';
   }
+
+  @override
+  String get cheatModeTitle => '此存檔帶有 MARVIN 標記';
+
+  @override
+  String get cheatModeBody =>
+      '此存檔中使用過作弊模式。因此遊戲會將其標記為 MARVIN，並且不再解鎖任何成就。移除後，存檔會恢復為普通存檔。儲存時照常會建立備份。';
+
+  @override
+  String get cheatModeQueued => '儲存時將移除 MARVIN 標記';
+
+  @override
+  String get cheatModeAction => '移除 MARVIN 標記';
+
+  @override
+  String get cheatModeUnavailable => '目前無法移除標記 — 此存檔無法寫入。';
 
   @override
   String get statisticsTitle => '統計';

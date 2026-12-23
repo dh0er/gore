@@ -1347,6 +1347,9 @@ fn plan_removed_from_world_removal(
     let Some((path, set_prop)) = find_property_by_name(root, REMOVED_FROM_WORLD_SET) else {
         return Ok(None);
     };
+    if !matches!(set_prop.value, PropertyValue::Set { .. }) {
+        return Err(unreadable(REMOVED_FROM_WORLD_SET));
+    }
     if !removed_from_world(set_prop, id) {
         return Ok(None);
     }
@@ -1357,6 +1360,12 @@ fn plan_removed_from_world_removal(
         enclosing: chain.enclosing_size_fields,
         value: id.to_string(),
     }))
+}
+
+/// A container the save holds but this version cannot decode. Taking it for empty
+/// would revive the NPC halfway and call it done.
+fn unreadable(name: &str) -> CoreError {
+    CoreError::Validation(format!("the save's {name} cannot be read"))
 }
 
 /// Does the [`REMOVED_FROM_WORLD_SET`] property list NPC `id`?
@@ -1449,7 +1458,7 @@ fn plan_dead_loose_tag_removal(
         return Ok(None); // no loose-tags map => nothing to strip
     };
     let PropertyValue::Map { entries, .. } = &map_prop.value else {
-        return Ok(None);
+        return Err(unreadable(LOOSE_TAGS_MAP));
     };
     let Some(entry_index) = entries
         .iter()
@@ -3310,6 +3319,35 @@ mod tests {
         let snapshot = payload.clone();
         apply_revive(&mut payload, id).unwrap();
         assert_eq!(payload, snapshot, "second revive is a byte-identical no-op");
+    }
+
+    #[test]
+    fn revive_refuses_when_the_death_tags_cannot_be_read() {
+        let id = "OM_GRD_Drake-1";
+        let mut payload = private_root(&[
+            character_state_map(
+                "AttributesMap",
+                ATTRIBUTES_TYPE,
+                &[(id, wounded_attributes_entry_value(100.0, 0.0, 100.0))],
+            ),
+            loose_tags_map(&[(id, &["State.Dead"])]),
+        ]);
+        let tag = fstring("State.Dead");
+        let at = payload
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .unwrap();
+        payload[at..at + 4].copy_from_slice(&761_540_914u32.to_le_bytes());
+
+        let undecoded = crate::properties::parse_private_root_tolerant(&payload)
+            .unwrap()
+            .undecoded;
+        assert_eq!(undecoded.len(), 1);
+        let _known = crate::properties::KnownUndecoded::accept(&undecoded);
+        let before = payload.clone();
+        let error = apply_revive(&mut payload, id).unwrap_err().to_string();
+        assert!(error.contains(LOOSE_TAGS_MAP), "{error}");
+        assert_eq!(payload, before);
     }
 
     #[test]

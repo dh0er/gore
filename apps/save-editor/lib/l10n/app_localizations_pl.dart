@@ -3204,6 +3204,24 @@ class AppLocalizationsPl extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Ten zapis ma oznaczenie MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'W tym zapisie użyto trybu oszustw. Dlatego gra oznacza go jako MARVIN i nie odblokowuje już w nim osiągnięć. Po usunięciu oznaczenia znów jest zwykłym zapisem. Przy zapisie jak zawsze tworzona jest kopia zapasowa.';
+
+  @override
+  String get cheatModeQueued =>
+      'Oznaczenie MARVIN zostanie usunięte przy zapisie';
+
+  @override
+  String get cheatModeAction => 'Usuń oznaczenie MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Oznaczenia nie można teraz usunąć — tego zapisu nie da się zapisać na dysku.';
+
+  @override
   String get statisticsTitle => 'Statystyki';
 
   @override

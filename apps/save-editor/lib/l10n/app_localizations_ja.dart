@@ -3085,6 +3085,22 @@ class AppLocalizationsJa extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'このセーブデータにはMARVINタグが付いています';
+
+  @override
+  String get cheatModeBody =>
+      'このセーブデータではチートモードが使用されました。そのためゲームはMARVINタグを付け、実績を解除しなくなります。タグを外すと通常のセーブデータに戻ります。保存時にはいつも通りバックアップが作成されます。';
+
+  @override
+  String get cheatModeQueued => 'MARVINタグは保存時に外れます';
+
+  @override
+  String get cheatModeAction => 'MARVINタグを外す';
+
+  @override
+  String get cheatModeUnavailable => '現在タグを外せません — このセーブデータには書き込めません。';
+
+  @override
   String get statisticsTitle => '統計';
 
   @override

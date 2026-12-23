@@ -3193,6 +3193,23 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Esta partida lleva la etiqueta MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'En esta partida se usó el modo de trucos. Por eso el juego la etiqueta como MARVIN y ya no desbloquea logros en ella. Al quitar la etiqueta vuelve a ser una partida normal. Al guardar se crea una copia de seguridad, como siempre.';
+
+  @override
+  String get cheatModeQueued => 'La etiqueta MARVIN se quitará al guardar';
+
+  @override
+  String get cheatModeAction => 'Quitar etiqueta MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'La etiqueta no se puede quitar ahora: esta partida no se puede escribir.';
+
+  @override
   String get statisticsTitle => 'Estadísticas';
 
   @override

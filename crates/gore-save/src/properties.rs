@@ -9,14 +9,15 @@
 //! FString class | u8 flag | PropertyList ("None"-terminated) | u32 footer
 //! ```
 //!
-//! Property tag (G1R variant of FPropertyTag):
+//! Property tag (Unreal's FPropertyTag with a complete type name):
 //! ```text
 //! FString name      "None" => terminator, nothing follows
-//! FString type
-//! [type descriptors]
-//! u32 array_index   observed 0 everywhere
+//! TypeName type     FString name | u32 parameter count | that many TypeNames
 //! u32 size          payload byte count (BoolProperty: 0)
-//! u8  tag_flags     EPropertyTagFlags: 0x08 native-serialize, 0x10 bool-true
+//! u8  tag_flags     EPropertyTagFlags, see the TAG_FLAG_* constants
+//! [u32 array_index]     only with flag 0x01
+//! [16 bytes GUID]       only with flag 0x02
+//! [extensions]          only with flag 0x04
 //! [size bytes payload]
 //! ```
 //!
@@ -27,14 +28,27 @@
 
 use crate::{CoreError, Reader};
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+const TAG_FLAG_ARRAY_INDEX: u8 = 0x01;
+const TAG_FLAG_PROPERTY_GUID: u8 = 0x02;
+const TAG_FLAG_EXTENSIONS: u8 = 0x04;
+const TAG_EXTENSION_OVERRIDABLE: u8 = 0x02;
+/// Set when anything stands between the flags and the value.
+pub(crate) const TAG_FLAGS_WITH_FIELDS: u8 =
+    TAG_FLAG_ARRAY_INDEX | TAG_FLAG_PROPERTY_GUID | TAG_FLAG_EXTENSIONS;
 pub const TAG_FLAG_NATIVE_SERIALIZE: u8 = 0x08;
 pub const TAG_FLAG_BOOL_TRUE: u8 = 0x10;
 
 const MAX_DEPTH: usize = 96;
+
+/// Bounds on a serialized type name. The deepest real one is a map of structs.
+const MAX_TYPE_PARAMS: usize = 8;
+const MAX_TYPE_DEPTH: usize = 8;
 
 /// An interned property or type name.
 ///
@@ -254,6 +268,30 @@ pub struct RootObject {
     pub footer: u32,
     /// Total bytes consumed (== payload length when fully parsed).
     pub consumed: usize,
+    /// Values kept as raw bytes because their encoding is not understood. Only
+    /// [`parse_private_root_tolerant`] ever fills this; a strict parse fails instead.
+    pub undecoded: Vec<UndecodedValue>,
+}
+
+/// One sized value that could not be decoded and was kept raw, as
+/// [`PropertyValue::Opaque`] or [`StructValue::UndecodedInstance`], so the rest of
+/// the save stays usable. For the latter the name is the struct's actual type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecodedValue {
+    pub name: String,
+    pub type_name: String,
+    pub value_offset: usize,
+    pub value_size: usize,
+    pub error: String,
+    /// SHA-1 of the raw value, so a write can prove it still carries exactly the
+    /// values it could not read before the edit, and no others.
+    sha1: [u8; 20],
+}
+
+impl UndecodedValue {
+    fn same_value(&self, other: &Self) -> bool {
+        self.name == other.name && self.type_name == other.type_name && self.sha1 == other.sha1
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,6 +301,9 @@ pub struct Property {
     pub descriptor: Descriptor,
     pub array_index: u32,
     pub tag_flags: u8,
+    /// Bytes of optional tag fields (array index, property GUID, extensions)
+    /// between `tag_flags` and the value. Zero for all but exotic tags.
+    pub tag_extra_size: u8,
     /// Absolute offset of the sized value payload within the parsed buffer.
     pub value_offset: usize,
     pub value_size: usize,
@@ -271,10 +312,9 @@ pub struct Property {
 
 impl Property {
     /// Absolute offset of the tag's u32 `size` field. The value payload is
-    /// always preceded by `u32 size | u8 tag_flags`, so the size field sits
-    /// five bytes before the recorded value offset.
+    /// preceded by `u32 size | u8 tag_flags | optional fields`.
     pub fn size_field_offset(&self) -> usize {
-        self.value_offset - 5
+        self.value_offset - 5 - usize::from(self.tag_extra_size)
     }
 }
 
@@ -374,6 +414,12 @@ pub enum StructValue {
     GameplayTagContainer(Vec<String>),
     /// FInstancedStruct; `None` when unset (empty type, zero size).
     Instanced(Option<InstancedStruct>),
+    /// A populated FInstancedStruct whose body could not be decoded. Only a tolerant
+    /// parse produces it, see [`RootObject::undecoded`].
+    UndecodedInstance {
+        actual_type: PropStr,
+        size: usize,
+    },
     Properties(Vec<Property>),
 }
 
@@ -571,6 +617,7 @@ fn value_kind(value: &PropertyValue) -> &'static str {
         PropertyValue::SoftObject(_) => "SoftObject",
         PropertyValue::Struct(StructValue::Properties(_)) => "Struct",
         PropertyValue::Struct(StructValue::Instanced(_)) => "InstancedStruct",
+        PropertyValue::Struct(StructValue::UndecodedInstance { .. }) => "Opaque",
         PropertyValue::Struct(_) => "NativeStruct",
         PropertyValue::Array { .. } => "Array",
         PropertyValue::ObjectInstances(_) => "ObjectInstances",
@@ -1443,6 +1490,7 @@ fn property_kind(value: &PropertyValue) -> &'static str {
     match value {
         PropertyValue::Struct(StructValue::Properties(_)) => "struct",
         PropertyValue::Struct(StructValue::Instanced(_)) => "instancedStruct",
+        PropertyValue::Struct(StructValue::UndecodedInstance { .. }) => "opaque",
         PropertyValue::Struct(_) => "nativeStruct",
         PropertyValue::Array { .. } => "array",
         PropertyValue::ObjectInstances(_) => "objectArray",
@@ -1462,7 +1510,9 @@ fn inline_struct_type(value: &PropertyValue) -> Option<&'static str> {
         PropertyValue::Struct(StructValue::Guid(_)) => Some("Guid"),
         PropertyValue::Struct(StructValue::DateTime(_)) => Some("DateTime"),
         PropertyValue::Struct(StructValue::GameplayTagContainer(_)) => Some("GameplayTagContainer"),
-        PropertyValue::Struct(StructValue::Instanced(_)) => Some("InstancedStruct"),
+        PropertyValue::Struct(
+            StructValue::Instanced(_) | StructValue::UndecodedInstance { .. },
+        ) => Some("InstancedStruct"),
         PropertyValue::Struct(StructValue::Properties(_)) => Some("Struct"),
         _ => None,
     }
@@ -1525,6 +1575,9 @@ fn browse_value_preview(value: &PropertyValue) -> String {
             instance.properties.len()
         ),
         PropertyValue::Struct(StructValue::Instanced(None)) => "empty".to_string(),
+        PropertyValue::Struct(StructValue::UndecodedInstance { actual_type, size }) => {
+            format!("{actual_type} · {size} bytes")
+        }
         PropertyValue::Struct(StructValue::Properties(inner)) => {
             format!("{} properties", inner.len())
         }
@@ -1750,11 +1803,11 @@ pub fn patch_scalar(
             write(payload, property.value_offset, property.value_size, &[v])
         }
         ("BoolProperty", ScalarValue::Bool(v)) => {
-            // No payload; the value is tag_flags bit 0x10, one byte before the
-            // recorded value offset.
+            // No payload; the value is tag_flags bit 0x10, right before the
+            // optional tag fields.
             let flag_offset = property
                 .value_offset
-                .checked_sub(1)
+                .checked_sub(1 + usize::from(property.tag_extra_size))
                 .ok_or_else(|| CoreError::Parse("bool tag offset underflow".to_string()))?;
             if flag_offset >= payload.len() {
                 return Err(CoreError::Parse(
@@ -1974,6 +2027,9 @@ pub fn container_layout(payload: &[u8], property: &Property) -> Result<Container
     let count_offset = r.abs_pos();
     let count = r.u32()? as usize;
     let mut element_ranges = Vec::with_capacity(count.min(1 << 16));
+    // Only byte ranges are wanted here, and the tree these elements come from has
+    // already been accepted, so a value it had to keep raw must not fail this.
+    let _tolerant = TolerantScope::enter();
     for _ in 0..count {
         let start = r.abs_pos();
         read_inline_value(&mut r, inner, 0)?;
@@ -2091,6 +2147,7 @@ pub fn map_layout(payload: &[u8], property: &Property) -> Result<MapLayout, Core
     let count_offset = r.abs_pos();
     let count = r.u32()? as usize;
     let mut entry_ranges = Vec::with_capacity(count.min(1 << 16));
+    let _tolerant = TolerantScope::enter(); // see `container_layout`
     for _ in 0..count {
         let start = r.abs_pos();
         read_inline_value(&mut r, key, 0)?;
@@ -2715,10 +2772,108 @@ thread_local! {
     pub static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Parse a full decompressed private payload (strict: every byte accounted for).
+thread_local! {
+    /// `Some` while a tolerant parse is running: collects the values it had to keep
+    /// raw. `None` makes any undecodable value fail the whole parse.
+    static UNDECODED: RefCell<Option<Vec<UndecodedValue>>> = const { RefCell::new(None) };
+    /// The undecodable values [`parse_private_root`] accepts on this thread, see
+    /// [`KnownUndecoded`].
+    static KNOWN_UNDECODED: RefCell<Vec<UndecodedValue>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Restores the previous collector even when the parse unwinds, so one failure can
+/// not leave a later strict parse on this thread tolerant.
+struct TolerantScope(Option<Vec<UndecodedValue>>);
+
+impl TolerantScope {
+    fn enter() -> Self {
+        Self(UNDECODED.with(|cell| cell.replace(Some(Vec::new()))))
+    }
+
+    fn collected(&self) -> Vec<UndecodedValue> {
+        UNDECODED.with(|cell| cell.borrow_mut().take().unwrap_or_default())
+    }
+}
+
+impl Drop for TolerantScope {
+    fn drop(&mut self) {
+        UNDECODED.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// The first of `before` that `after` no longer holds unchanged.
+pub(crate) fn lost_undecoded<'a>(
+    before: &'a [UndecodedValue],
+    after: &[UndecodedValue],
+) -> Option<&'a UndecodedValue> {
+    let mut left: Vec<_> = after.iter().collect();
+    before.iter().find(
+        |value| match left.iter().position(|other| other.same_value(value)) {
+            Some(at) => {
+                left.swap_remove(at);
+                false
+            }
+            None => true,
+        },
+    )
+}
+
+/// While alive, [`parse_private_root`] on this thread accepts the undecodable values
+/// the save already held BEFORE it was edited.
+///
+/// The strict parse is the gate every write has to pass: a stale size field makes
+/// some enclosing value undecodable, and tolerating that would ship a corrupt save.
+/// So a write tolerates exactly the values it was handed, byte for byte, and still
+/// fails on any new one.
+pub(crate) struct KnownUndecoded(Vec<UndecodedValue>);
+
+impl KnownUndecoded {
+    pub(crate) fn accept(undecoded: &[UndecodedValue]) -> Self {
+        Self(KNOWN_UNDECODED.with(|cell| cell.replace(undecoded.to_vec())))
+    }
+}
+
+impl Drop for KnownUndecoded {
+    fn drop(&mut self) {
+        KNOWN_UNDECODED.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// Parse a full decompressed private payload (strict: every byte accounted for and
+/// every value decoded, except those a [`KnownUndecoded`] guard vouches for).
 pub fn parse_private_root(payload: &[u8]) -> Result<RootObject, CoreError> {
+    if KNOWN_UNDECODED.with(|cell| cell.borrow().is_empty()) {
+        PARSE_COUNT.with(|c| c.set(c.get() + 1));
+        return parse_private_root_at(payload, 0);
+    }
+    let root = parse_private_root_tolerant(payload)?;
+    KNOWN_UNDECODED.with(|cell| {
+        let known = cell.borrow();
+        match root
+            .undecoded
+            .iter()
+            .find(|value| !known.iter().any(|known| known.same_value(value)))
+        {
+            Some(value) => Err(CoreError::Parse(value.error.clone())),
+            None => Ok(()),
+        }
+    })?;
+    Ok(root)
+}
+
+/// Like [`parse_private_root`], but a value that cannot be decoded is kept as raw
+/// bytes instead of failing the whole save.
+///
+/// Every tagged property states its own size, so the damage of one unknown encoding
+/// ends at that property. So does every InstancedStruct, which matters because the
+/// save's largest map holds one per game system. The innermost of them that contains
+/// the value is kept raw and listed in [`RootObject::undecoded`].
+pub fn parse_private_root_tolerant(payload: &[u8]) -> Result<RootObject, CoreError> {
     PARSE_COUNT.with(|c| c.set(c.get() + 1));
-    parse_private_root_at(payload, 0)
+    let scope = TolerantScope::enter();
+    let mut root = parse_private_root_at(payload, 0)?;
+    root.undecoded = scope.collected();
+    Ok(root)
 }
 
 /// Like [`parse_private_root`] but the object begins at absolute offset `start`
@@ -2773,6 +2928,7 @@ pub fn parse_property_list_root_at(payload: &[u8], start: usize) -> Result<RootO
         properties,
         footer: 0,
         consumed: r.abs_pos(),
+        undecoded: Vec::new(),
     })
 }
 
@@ -2787,6 +2943,7 @@ fn read_object(r: &mut Reader, depth: usize) -> Result<RootObject, CoreError> {
         properties,
         footer,
         consumed: r.abs_pos(),
+        undecoded: Vec::new(),
     })
 }
 
@@ -2814,20 +2971,23 @@ fn read_property(
     depth: usize,
 ) -> Result<Property, CoreError> {
     let descriptor = read_descriptor(r, &type_name)?;
-    let array_index = r.u32()?;
     let size = r.u32()? as usize;
     let tag_flags = r.u8()?;
+    let extra_start = r.abs_pos();
+    let array_index = read_optional_tag_fields(r, tag_flags)?;
     let value_offset = r.abs_pos();
+    let tag_extra_size = (value_offset - extra_start) as u8;
 
     if type_name == "BoolProperty" {
-        // Bool carries no payload; value lives in tag_flags bit 0x10 and the
-        // u32 read as `size` above is the bool's (always zero) size field.
+        // Bool carries no payload; its value lives in tag_flags bit 0x10 and its
+        // size is always zero.
         return Ok(Property {
             name,
             type_name,
             descriptor,
             array_index,
             tag_flags,
+            tag_extra_size,
             value_offset,
             value_size: 0,
             value: PropertyValue::Bool(tag_flags & TAG_FLAG_BOOL_TRUE != 0),
@@ -2835,89 +2995,182 @@ fn read_property(
     }
 
     let body = r.read(size)?;
-    let mut sub = Reader::new(body, value_offset);
-    let value = read_sized_value(&mut sub, &type_name, &descriptor, tag_flags, depth)?;
-    if sub.remaining() != 0 {
-        return Err(CoreError::Parse(format!(
-            "property {name} ({type_name}) left {} of {} payload bytes at 0x{:x}",
-            sub.remaining(),
-            size,
-            sub.abs_pos(),
-        )));
-    }
+    let value = decode_or_keep_raw(&name, &type_name, body, value_offset, |sub| {
+        let value = read_sized_value(sub, &type_name, &descriptor, tag_flags, depth)?;
+        if sub.remaining() != 0 {
+            return Err(CoreError::Parse(format!(
+                "property {name} ({type_name}) left {} of {} payload bytes at 0x{:x}",
+                sub.remaining(),
+                size,
+                sub.abs_pos(),
+            )));
+        }
+        Ok(value)
+    })?
+    .unwrap_or_else(|| PropertyValue::Opaque(body.to_vec()));
     Ok(Property {
         name,
         type_name,
         descriptor,
         array_index,
         tag_flags,
+        tag_extra_size,
         value_offset,
         value_size: size,
         value,
     })
 }
 
+/// Decode a value whose byte range is known. `None` means it could not be decoded
+/// and a tolerant parse is running: the value was listed as undecoded and the caller
+/// keeps its bytes. A strict parse gets the error instead.
+fn decode_or_keep_raw<T>(
+    name: &str,
+    type_name: &str,
+    body: &[u8],
+    offset: usize,
+    decode: impl FnOnce(&mut Reader) -> Result<T, CoreError>,
+) -> Result<Option<T>, CoreError> {
+    let mark = UNDECODED.with(|cell| cell.borrow().as_ref().map(Vec::len));
+    let error = match decode(&mut Reader::new(body, offset)) {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    let Some(mark) = mark else {
+        return Err(error);
+    };
+    UNDECODED.with(|cell| {
+        if let Some(undecoded) = cell.borrow_mut().as_mut() {
+            // Values recorded inside this one are part of its raw bytes now.
+            undecoded.truncate(mark);
+            undecoded.push(UndecodedValue {
+                name: name.to_string(),
+                type_name: type_name.to_string(),
+                value_offset: offset,
+                value_size: body.len(),
+                error: error.to_string(),
+                sha1: Sha1::digest(body).into(),
+            });
+        }
+    });
+    Ok(None)
+}
+
+/// The tag fields that are only present when their flag is set, in the order
+/// Unreal's `FPropertyTag` writes them. Returns the array index (0 when absent).
+///
+/// None of them counts towards the tag's `size`. Reading a value without skipping
+/// them takes the first bytes of a GUID for a string length.
+fn read_optional_tag_fields(r: &mut Reader, tag_flags: u8) -> Result<u32, CoreError> {
+    let array_index = if tag_flags & TAG_FLAG_ARRAY_INDEX != 0 {
+        r.u32()?
+    } else {
+        0
+    };
+    if tag_flags & TAG_FLAG_PROPERTY_GUID != 0 {
+        r.read(16)?;
+    }
+    if tag_flags & TAG_FLAG_EXTENSIONS != 0 {
+        let extensions = r.u8()?;
+        if extensions & TAG_EXTENSION_OVERRIDABLE != 0 {
+            let _operation = r.u8()?;
+            let _experimental = r.u32()?;
+        }
+    }
+    Ok(array_index)
+}
+
+/// One node of a serialized property type name: a name, then the number of its
+/// parameters, then those parameters as nodes of the same shape. A
+/// `StructProperty` has its struct (whose own parameter is the package) and, for
+/// user-defined structs, the struct's GUID; a `MapProperty` has its key and value.
+struct TypeName {
+    name: PropStr,
+    params: Vec<TypeName>,
+}
+
+fn read_type_name(r: &mut Reader, depth: usize) -> Result<TypeName, CoreError> {
+    let name = r.prop_str()?;
+    let params = read_type_params(r, depth)?;
+    Ok(TypeName { name, params })
+}
+
+fn read_type_params(r: &mut Reader, depth: usize) -> Result<Vec<TypeName>, CoreError> {
+    let count = r.u32()? as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count > MAX_TYPE_PARAMS || depth > MAX_TYPE_DEPTH {
+        return Err(CoreError::Parse(format!(
+            "implausible property type name with {count} parameters at 0x{:x}",
+            r.abs_pos()
+        )));
+    }
+    (0..count).map(|_| read_type_name(r, depth + 1)).collect()
+}
+
+impl TypeName {
+    /// The name and its first parameter: a struct or enum and its package.
+    fn into_named(self) -> (PropStr, PropStr) {
+        let package = self.params.into_iter().next();
+        (
+            self.name,
+            package.map_or_else(|| PropStr::new(""), |package| package.name),
+        )
+    }
+
+    fn into_inner(self) -> InnerDescriptor {
+        let mut params = self.params.into_iter();
+        let mut inner = InnerDescriptor {
+            type_name: self.name,
+            struct_type: None,
+            enum_type: None,
+        };
+        match inner.type_name.as_str() {
+            "StructProperty" => {
+                inner.struct_type = params.next().map(|node| Box::new(node.into_named()));
+            }
+            "EnumProperty" | "ByteProperty" => {
+                inner.enum_type = enum_descriptor(params);
+            }
+            _ => {}
+        }
+        inner
+    }
+}
+
+/// (enum, package, underlying type). A `ByteProperty` that holds an enum names the
+/// enum only; its underlying type stays empty.
+fn enum_descriptor(
+    mut params: impl Iterator<Item = TypeName>,
+) -> Option<Box<(PropStr, PropStr, PropStr)>> {
+    let (enum_type, package) = params.next()?.into_named();
+    let underlying = params
+        .next()
+        .map_or_else(|| PropStr::new(""), |node| node.name);
+    Some(Box::new((enum_type, package, underlying)))
+}
+
 fn read_descriptor(r: &mut Reader, type_name: &str) -> Result<Descriptor, CoreError> {
     let mut descriptor = Descriptor::default();
+    let mut params = read_type_params(r, 0)?.into_iter();
     match type_name {
         "StructProperty" => {
-            descriptor.struct_type = Some(Box::new(read_struct_descriptor(r)?));
+            descriptor.struct_type = params.next().map(|node| Box::new(node.into_named()));
         }
-        "EnumProperty" => {
-            descriptor.enum_type = Some(Box::new(read_enum_descriptor(r)?));
-        }
+        "EnumProperty" | "ByteProperty" => descriptor.enum_type = enum_descriptor(params),
         "ArrayProperty" | "SetProperty" => {
-            descriptor.inner = Some(Box::new(read_inner_descriptor(r)?));
+            descriptor.inner = params.next().map(|node| Box::new(node.into_inner()));
         }
         "MapProperty" => {
-            let _count = r.u32()?;
-            let key = read_inner_descriptor_body(r)?;
-            // key_flags u32 separates the key descriptor from the value type.
-            let _key_flags = r.u32()?;
-            let value = read_inner_descriptor_body(r)?;
-            descriptor.map = Some(Box::new((key, value)));
+            descriptor.map = params
+                .next()
+                .zip(params.next())
+                .map(|(key, value)| Box::new((key.into_inner(), value.into_inner())));
         }
         _ => {}
     }
     Ok(descriptor)
-}
-
-fn read_struct_descriptor(r: &mut Reader) -> Result<(PropStr, PropStr), CoreError> {
-    let _count = r.u32()?;
-    let struct_type = r.prop_str()?;
-    let _package_count = r.u32()?;
-    let package = r.prop_str()?;
-    Ok((struct_type, package))
-}
-
-fn read_enum_descriptor(r: &mut Reader) -> Result<(PropStr, PropStr, PropStr), CoreError> {
-    let _count = r.u32()?;
-    let enum_type = r.prop_str()?;
-    let _package_count = r.u32()?;
-    let package = r.prop_str()?;
-    let _underlying_count = r.u32()?;
-    let underlying = r.prop_str()?;
-    Ok((enum_type, package, underlying))
-}
-
-fn read_inner_descriptor(r: &mut Reader) -> Result<InnerDescriptor, CoreError> {
-    let _count = r.u32()?;
-    read_inner_descriptor_body(r)
-}
-
-fn read_inner_descriptor_body(r: &mut Reader) -> Result<InnerDescriptor, CoreError> {
-    let type_name = r.prop_str()?;
-    let mut inner = InnerDescriptor {
-        type_name: type_name.clone(),
-        struct_type: None,
-        enum_type: None,
-    };
-    match type_name.as_str() {
-        "StructProperty" => inner.struct_type = Some(Box::new(read_struct_descriptor(r)?)),
-        "EnumProperty" => inner.enum_type = Some(Box::new(read_enum_descriptor(r)?)),
-        _ => {}
-    }
-    Ok(inner)
 }
 
 fn read_sized_value(
@@ -3040,6 +3293,7 @@ fn read_inline_value(
         "FloatProperty" => Ok(PropertyValue::Float(r.f32()?)),
         "DoubleProperty" => Ok(PropertyValue::Double(r.f64()?)),
         "BoolProperty" => Ok(PropertyValue::Bool(r.u8()? != 0)),
+        "ByteProperty" if inner.enum_type.is_some() => Ok(PropertyValue::Enum(r.fstring()?)),
         "ByteProperty" => Ok(PropertyValue::Byte(r.u8()?)),
         "StrProperty" => Ok(PropertyValue::Str(r.fstring()?)),
         "NameProperty" => Ok(PropertyValue::Name(r.fstring()?)),
@@ -3141,19 +3395,28 @@ fn read_struct_value(
             if data_size == 0 {
                 return Ok(StructValue::Instanced(None));
             }
-            let mut sub = Reader::new(body, body_base);
-            let properties = read_property_list(&mut sub, depth + 1)?;
-            if sub.remaining() != 0 {
-                return Err(CoreError::Parse(format!(
-                    "InstancedStruct {actual_type} left {} of {data_size} bytes",
-                    sub.remaining()
-                )));
-            }
-            Ok(StructValue::Instanced(Some(InstancedStruct {
-                actual_type,
-                data_size_offset,
-                properties,
-            })))
+            let properties =
+                decode_or_keep_raw(&actual_type, "InstancedStruct", body, body_base, |sub| {
+                    let properties = read_property_list(sub, depth + 1)?;
+                    if sub.remaining() != 0 {
+                        return Err(CoreError::Parse(format!(
+                            "InstancedStruct {actual_type} left {} of {data_size} bytes",
+                            sub.remaining()
+                        )));
+                    }
+                    Ok(properties)
+                })?;
+            Ok(match properties {
+                Some(properties) => StructValue::Instanced(Some(InstancedStruct {
+                    actual_type,
+                    data_size_offset,
+                    properties,
+                })),
+                None => StructValue::UndecodedInstance {
+                    actual_type,
+                    size: data_size,
+                },
+            })
         }
         other => Err(CoreError::Parse(format!(
             "native struct {other:?} has no decoder"
@@ -4258,6 +4521,7 @@ mod tests {
                 descriptor: Descriptor::default(),
                 array_index: 0,
                 tag_flags: 0,
+                tag_extra_size: 0,
                 value_offset: 32,
                 value_size: 4,
                 value: PropertyValue::Int(value),
@@ -4272,6 +4536,7 @@ mod tests {
                 descriptor: Descriptor::default(),
                 array_index: 0,
                 tag_flags: 0,
+                tag_extra_size: 0,
                 value_offset: 16,
                 value_size: 64,
                 value: PropertyValue::Map {
@@ -4291,6 +4556,7 @@ mod tests {
             }],
             footer: 0,
             consumed: 0,
+            undecoded: Vec::new(),
         };
         let result = browse_properties(
             &root,
@@ -5660,5 +5926,220 @@ mod tests {
             let hit = hits.iter().find(|h| h.display == name).unwrap();
             assert!(hit.editable, "{name} should be editable");
         }
+    }
+
+    const GUID: [u8; 16] = *b"I2d-GUID-16bytes";
+
+    /// The part of a tag after its type, with the optional fields `flags` announces.
+    fn header_with_fields(size: u32, flags: u8) -> Vec<u8> {
+        let mut out = header(size, flags);
+        if flags & TAG_FLAG_ARRAY_INDEX != 0 {
+            out.extend_from_slice(&3u32.to_le_bytes());
+        }
+        if flags & TAG_FLAG_PROPERTY_GUID != 0 {
+            out.extend_from_slice(&GUID);
+        }
+        if flags & TAG_FLAG_EXTENSIONS != 0 {
+            out.push(TAG_EXTENSION_OVERRIDABLE);
+            out.push(1); // operation
+            out.extend_from_slice(&1u32.to_le_bytes()); // experimental flag
+        }
+        out
+    }
+
+    fn str_property_with_fields(name: &str, value: &str, flags: u8) -> Vec<u8> {
+        let payload = fstring(value);
+        let mut out = tag(name, "StrProperty");
+        out.extend_from_slice(&header_with_fields(payload.len() as u32, flags));
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn value_at<'a>(root: &'a RootObject, path: &[&str]) -> &'a Property {
+        let path = path.iter().map(ToString::to_string).collect::<Vec<_>>();
+        resolve(&root.properties, &parse_path(&path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn optional_tag_fields_are_not_part_of_the_value() {
+        for flags in 0..8 {
+            let mut props = str_property_with_fields("m_Name", "Diego", flags);
+            props.extend_from_slice(&int_property("m_After", 7));
+            let payload = root("/Script/Test.Save", &props);
+            let parsed = parse_private_root(&payload).unwrap();
+
+            let name = value_at(&parsed, &["m_Name"]);
+            assert_eq!(name.value, PropertyValue::Str("Diego".into()), "{flags:#x}");
+            assert_eq!(name.array_index, if flags & 1 != 0 { 3 } else { 0 });
+            let size_at = name.size_field_offset();
+            assert_eq!(
+                payload[size_at..size_at + 4],
+                (name.value_size as u32).to_le_bytes(),
+                "{flags:#x}"
+            );
+            assert_eq!(
+                value_at(&parsed, &["m_After"]).value,
+                PropertyValue::Int(7),
+                "{flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn edits_keep_optional_tag_fields() {
+        let flags = TAG_FLAG_ARRAY_INDEX | TAG_FLAG_PROPERTY_GUID | TAG_FLAG_EXTENSIONS;
+        let mut props = str_property_with_fields("m_Name", "Diego", flags);
+        props.extend_from_slice(&tag("m_Dead", "BoolProperty"));
+        props.extend_from_slice(&header_with_fields(0, flags));
+        let mut payload = root("/Script/Test.Save", &props);
+
+        let parsed = parse_private_root(&payload).unwrap();
+        let dead = value_at(&parsed, &["m_Dead"]).clone();
+        patch_scalar(&mut payload, &dead, ScalarValue::Bool(true)).unwrap();
+        let name = value_at(&parsed, &["m_Name"]).clone();
+        patch_string(&mut payload, &name, &[], "Diego the Shadow").unwrap();
+
+        let mut expected = str_property_with_fields("m_Name", "Diego the Shadow", flags);
+        expected.extend_from_slice(&tag("m_Dead", "BoolProperty"));
+        expected.extend_from_slice(&header_with_fields(0, flags | TAG_FLAG_BOOL_TRUE));
+        assert_eq!(payload, root("/Script/Test.Save", &expected));
+    }
+
+    #[test]
+    fn a_struct_type_may_carry_its_guid() {
+        let mut body = int_property("m_Value", 5);
+        body.extend_from_slice(&fstring("None"));
+        let mut props = tag("m_UserStruct", "StructProperty");
+        props.extend_from_slice(&2u32.to_le_bytes());
+        props.extend_from_slice(&fstring("BP_Struct"));
+        props.extend_from_slice(&1u32.to_le_bytes());
+        props.extend_from_slice(&fstring("/Game/BP_Struct"));
+        props.extend_from_slice(&0u32.to_le_bytes());
+        props.extend_from_slice(&fstring("0123-4567"));
+        props.extend_from_slice(&header(body.len() as u32, 0));
+        props.extend_from_slice(&body);
+        let parsed = parse_private_root(&root("/Script/Test.Save", &props)).unwrap();
+
+        assert_eq!(
+            value_at(&parsed, &["m_UserStruct", "m_Value"]).value,
+            PropertyValue::Int(5)
+        );
+        let kind = parsed.properties[0]
+            .descriptor
+            .struct_type
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (kind.0.as_str(), kind.1.as_str()),
+            ("BP_Struct", "/Game/BP_Struct")
+        );
+    }
+
+    /// The likeliest shape behind "need 761540914, remaining 29": without the GUID in
+    /// the array's type name, everything after it was read from the wrong place.
+    #[test]
+    fn an_array_of_structs_may_carry_the_struct_guid() {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&int_property("m_Value", 5));
+        body.extend_from_slice(&fstring("None"));
+        let mut props = tag("m_UserStructs", "ArrayProperty");
+        props.extend_from_slice(&1u32.to_le_bytes());
+        props.extend_from_slice(&fstring("StructProperty"));
+        props.extend_from_slice(&2u32.to_le_bytes());
+        props.extend_from_slice(&fstring("BP_Struct"));
+        props.extend_from_slice(&1u32.to_le_bytes());
+        props.extend_from_slice(&fstring("/Game/BP_Struct"));
+        props.extend_from_slice(&0u32.to_le_bytes());
+        props.extend_from_slice(&fstring("2d643132-4ab1-4c2e-9f00-1b2c3d4e5f60"));
+        props.extend_from_slice(&header(body.len() as u32, 0));
+        props.extend_from_slice(&body);
+        props.extend_from_slice(&int_property("m_After", 7));
+        let parsed = parse_private_root(&root("/Script/Test.Save", &props)).unwrap();
+
+        assert_eq!(
+            value_at(&parsed, &["m_UserStructs", "[0]", "m_Value"]).value,
+            PropertyValue::Int(5)
+        );
+        assert_eq!(value_at(&parsed, &["m_After"]).value, PropertyValue::Int(7));
+    }
+
+    #[test]
+    fn an_implausible_type_name_is_refused() {
+        let mut props = tag("m_Broken", "StructProperty");
+        props.extend_from_slice(&u32::MAX.to_le_bytes());
+        let payload = root("/Script/Test.Save", &props);
+        assert!(parse_private_root(&payload).is_err());
+        // The tag itself is unreadable, so there is no size to skip it by.
+        assert!(parse_private_root_tolerant(&payload).is_err());
+    }
+
+    /// A string whose length field runs far past the value, like the one a player's
+    /// save failed on ("need 761540914, remaining 29").
+    fn unreadable_property(name: &str, last: u8) -> Vec<u8> {
+        let mut body = 761_540_914u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&[7; 28]);
+        body.push(last);
+        let mut out = tag(name, "StrProperty");
+        out.extend_from_slice(&header(body.len() as u32, 0));
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn payload_with_unreadable(last: u8) -> Vec<u8> {
+        let mut body = unreadable_property("m_Odd", last);
+        body.extend_from_slice(&int_property("m_Beside", 1));
+        body.extend_from_slice(&fstring("None"));
+        let mut props = tag("m_Struct", "StructProperty");
+        props.extend_from_slice(&1u32.to_le_bytes());
+        props.extend_from_slice(&fstring("InventoryData"));
+        props.extend_from_slice(&1u32.to_le_bytes());
+        props.extend_from_slice(&fstring("/Script/Test"));
+        props.extend_from_slice(&header(body.len() as u32, 0));
+        props.extend_from_slice(&body);
+        props.extend_from_slice(&int_property("m_After", 2));
+        root("/Script/Test.Save", &props)
+    }
+
+    #[test]
+    fn one_unreadable_value_costs_only_itself() {
+        let payload = payload_with_unreadable(7);
+        let error = parse_private_root(&payload).unwrap_err().to_string();
+        assert!(error.contains("need 761540914, remaining 29"), "{error}");
+
+        let parsed = parse_private_root_tolerant(&payload).unwrap();
+        assert_eq!(parsed.consumed, payload.len());
+        assert!(matches!(
+            value_at(&parsed, &["m_Struct", "m_Odd"]).value,
+            PropertyValue::Opaque(ref raw) if raw.len() == 33
+        ));
+        assert_eq!(
+            value_at(&parsed, &["m_Struct", "m_Beside"]).value,
+            PropertyValue::Int(1)
+        );
+        assert_eq!(value_at(&parsed, &["m_After"]).value, PropertyValue::Int(2));
+        assert_eq!(parsed.undecoded.len(), 1);
+        assert_eq!(parsed.undecoded[0].name, "m_Odd");
+
+        // Tolerance ends with the call that asked for it.
+        assert!(parse_private_root(&payload).is_err());
+    }
+
+    #[test]
+    fn a_write_accepts_only_the_unreadable_values_it_started_with() {
+        let before = payload_with_unreadable(7);
+        let undecoded = parse_private_root_tolerant(&before).unwrap().undecoded;
+        {
+            let _known = KnownUndecoded::accept(&undecoded);
+            assert_eq!(parse_private_root(&before).unwrap().undecoded, undecoded);
+            // The same property with other bytes is damage, not the old value.
+            assert!(parse_private_root(&payload_with_unreadable(8)).is_err());
+            // So is a stale size field around it.
+            let mut stale = before.clone();
+            let size_at =
+                value_at(&parse_private_root(&before).unwrap(), &["m_Struct"]).size_field_offset();
+            stale[size_at] -= 1;
+            assert!(parse_private_root(&stale).is_err());
+        }
+        assert!(parse_private_root(&before).is_err());
     }
 }

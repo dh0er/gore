@@ -91,6 +91,7 @@ pub const EDITS: &[&str] = &[
     "private.inventory.removeItem",
     "private.inventory.reset",
     "private.inventory.repairSlots",
+    "private.cheatMode.clear",
     "private.traders.setStock",
     "private.traders.addItem",
     "private.traders.removeItem",
@@ -109,6 +110,18 @@ pub const EDITS: &[&str] = &[
     "private.locks.setUnlocked",
     "private.skills.set",
 ];
+
+/// Whether an edit also changes what `PersistentDataList.sav` repeats about the save,
+/// so its write has to run with `syncPersistentDataList`.
+pub fn syncs_persistent_data_list(edit: &Value) -> bool {
+    edit["path"]
+        .as_str()
+        .is_some_and(changes_persistent_data_list)
+}
+
+pub(crate) fn changes_persistent_data_list(path: &str) -> bool {
+    path == "public.m_PlayerSaveName" || path == crate::cheat_mode::CLEAR_EDIT
+}
 
 pub fn mutates(command: &str) -> bool {
     matches!(

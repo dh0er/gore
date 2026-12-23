@@ -3168,6 +3168,23 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'This savegame carries the MARVIN tag';
+
+  @override
+  String get cheatModeBody =>
+      'Cheat mode was used in this savegame. The game therefore tags it MARVIN and unlocks no more achievements in it. Removing the tag makes it a normal savegame again. A backup is created when you save, as always.';
+
+  @override
+  String get cheatModeQueued => 'MARVIN tag will be removed on save';
+
+  @override
+  String get cheatModeAction => 'Remove MARVIN tag';
+
+  @override
+  String get cheatModeUnavailable =>
+      'The tag cannot be removed right now — this savegame cannot be written.';
+
+  @override
   String get statisticsTitle => 'Statistics';
 
   @override

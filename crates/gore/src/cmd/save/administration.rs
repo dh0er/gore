@@ -842,12 +842,10 @@ fn draft(v: &str, o: &Options) -> Result<Value> {
                     }
                 }
             }
-            if removed["path"] == "public.m_PlayerSaveName"
-                && data["edits"].as_array().is_some_and(|edits| {
-                    !edits
-                        .iter()
-                        .any(|edit| edit["path"] == "public.m_PlayerSaveName")
-                })
+            if api::syncs_persistent_data_list(&removed)
+                && data["edits"]
+                    .as_array()
+                    .is_some_and(|edits| !edits.iter().any(api::syncs_persistent_data_list))
             {
                 data.as_object_mut()
                     .unwrap()
@@ -958,7 +956,7 @@ fn draft_after_apply(mut data: Value, result: &Value) -> Result<Value> {
     let list = data["edits"].as_array().context("invalid draft")?;
     let consumed_sync = committed.iter().any(|index| {
         list.get(*index)
-            .is_some_and(|edit| edit["path"] == "public.m_PlayerSaveName")
+            .is_some_and(api::syncs_persistent_data_list)
     });
     data["edits"] = json!(
         list.iter()

@@ -3195,6 +3195,24 @@ class AppLocalizationsIt extends AppLocalizations {
   }
 
   @override
+  String get cheatModeTitle => 'Questo salvataggio ha il contrassegno MARVIN';
+
+  @override
+  String get cheatModeBody =>
+      'In questo salvataggio è stata usata la modalità trucchi. Per questo il gioco lo contrassegna con MARVIN e non vi sblocca più obiettivi. Senza il contrassegno torna a essere un salvataggio normale. Al salvataggio viene creato un backup, come sempre.';
+
+  @override
+  String get cheatModeQueued =>
+      'Il contrassegno MARVIN verrà rimosso al salvataggio';
+
+  @override
+  String get cheatModeAction => 'Rimuovi contrassegno MARVIN';
+
+  @override
+  String get cheatModeUnavailable =>
+      'Al momento il contrassegno non può essere rimosso — questo salvataggio non può essere scritto.';
+
+  @override
   String get statisticsTitle => 'Statistiche';
 
   @override
